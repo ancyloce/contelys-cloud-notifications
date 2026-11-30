@@ -1,0 +1,5 @@
+{
+  "variables": ["organizationName", "role"],
+  "expiry": "168h",
+  "link": "/invitations/{recipient}"
+}

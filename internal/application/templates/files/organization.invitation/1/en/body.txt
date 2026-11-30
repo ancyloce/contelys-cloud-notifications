@@ -1,0 +1,9 @@
+Hello,
+
+You are invited to join {{.organizationName}} on Contelys with the role {{.role}}.
+
+To accept the invitation, sign in with this email address and open this link:
+
+{{.link}}
+
+If you did not expect this invitation, you can ignore this email.
