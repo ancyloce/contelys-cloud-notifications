@@ -37,6 +37,8 @@ const (
 	configDir  = "/etc/notifications"
 	secretsDir = configDir + "/secrets"
 	revision   = "0123456789abcdef0123456789abcdef01234567"
+	// workloadSecret is Notifications' secret, which it presents to Identity for its workload tokens.
+	workloadSecret = "scenario-workload-secret"
 )
 
 // databases numbers the scenarios' databases.
@@ -106,7 +108,7 @@ func defaults(t *testing.T) settings {
 			"password_file": secretsDir + "/database-password",
 		},
 		"kafka":    map[string]any{"brokers": []string{kafkaHost + ":9092"}},
-		"internal": map[string]any{"url": "https://" + hostGateway + ":1"},
+		"internal": map[string]any{"url": "https://" + hostGateway + ":1", "secret_file": secretsDir + "/workload-secret"},
 		"smtp": map[string]any{
 			"host":     mailpitHost,
 			"port":     1025,
@@ -156,6 +158,7 @@ func files(t *testing.T, s settings, omit ...string) []testcontainers.ContainerF
 		configDir + "/ca.crt":             env.ca.PEM,
 		configDir + "/smtp-ca.crt":        env.ca.PEM,
 		secretsDir + "/database-password": []byte(databasePassword + "\n"),
+		secretsDir + "/workload-secret":   []byte(workloadSecret + "\n"),
 	}
 	var out []testcontainers.ContainerFile
 	for path, content := range all {

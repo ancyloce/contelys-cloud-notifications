@@ -1,0 +1,14 @@
+# The server interface of the scenarios' fake Organization Access, generated from Organization
+# Access's contract in the contracts module (Notifications ADR 0002): the invitation lookup, the one
+# operation that Notifications calls.
+package: gen
+generate:
+  std-http-server: true
+  models: true
+output-options:
+  include-operation-ids:
+    - lookUpInvitation
+import-mapping:
+  ../shared/problem.yaml: "-"
+  ../shared/minimum-authority-version.yaml: "-"
+output: gen/organizationaccess.gen.go
