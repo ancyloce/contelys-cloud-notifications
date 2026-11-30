@@ -2,6 +2,7 @@ package main
 
 import (
 	"errors"
+	netmail "net/mail"
 	"net/url"
 	"strings"
 	"time"
@@ -36,6 +37,9 @@ type settings struct {
 		// URL is the address of Edge's internal listener, under which each neighbour's slug
 		// names its operations.
 		URL string `yaml:"url"`
+		// SecretFile holds Notifications' own secret, which it presents to Identity for its
+		// workload tokens (ADR 0040).
+		SecretFile string `yaml:"secret_file"`
 	} `yaml:"internal"`
 	SMTP struct {
 		Host string `yaml:"host"`
@@ -93,13 +97,15 @@ func validate(s settings) error {
 	}
 	require(len(s.Kafka.Brokers) > 0, "kafka.brokers is required")
 	require(isHTTPS(s.Internal.URL), "internal.url must be an https URL")
+	require(s.Internal.SecretFile != "", "internal.secret_file is required")
 	require(s.Email.Enabled != nil, "email.enabled is required")
 	if s.emailEnabled() {
 		require(s.SMTP.Host != "" && s.SMTP.Port > 0 && s.SMTP.Port < 65536, "smtp.host and smtp.port are required")
 		if _, err := mail.ParseTLSMode(s.SMTP.TLS); err != nil {
 			problems = append(problems, err.Error())
 		}
-		require(s.SMTP.From != "", "smtp.from is required")
+		_, err := netmail.ParseAddress(s.SMTP.From)
+		require(err == nil, "smtp.from must be an email address")
 		require(s.SMTP.Timeouts.Connect > 0 && s.SMTP.Timeouts.Command > 0 && s.SMTP.Timeouts.Content > 0, "smtp.timeouts.connect, command and content must be positive")
 	}
 	require(s.Send.Concurrency > 0, "send.concurrency must be positive")
