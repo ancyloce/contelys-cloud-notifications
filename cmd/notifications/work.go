@@ -1,0 +1,156 @@
+package main
+
+import (
+	"context"
+	"log/slog"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/riverqueue/river"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/metric"
+
+	"github.com/ancyloce/contelys-cloud-libs-service/config"
+	"github.com/ancyloce/contelys-cloud-libs-service/inbox"
+	"github.com/ancyloce/contelys-cloud-libs-service/jobqueue"
+	"github.com/ancyloce/contelys-cloud-libs-service/tokens"
+
+	"github.com/ancyloce/contelys-cloud-notifications/internal/application/acceptance"
+	"github.com/ancyloce/contelys-cloud-notifications/internal/application/sending"
+	"github.com/ancyloce/contelys-cloud-notifications/internal/application/templates"
+	"github.com/ancyloce/contelys-cloud-notifications/internal/domain/notifications"
+	"github.com/ancyloce/contelys-cloud-notifications/internal/infrastructure/clients"
+	"github.com/ancyloce/contelys-cloud-notifications/internal/infrastructure/clients/organizationaccess"
+	"github.com/ancyloce/contelys-cloud-notifications/internal/infrastructure/events"
+	"github.com/ancyloce/contelys-cloud-notifications/internal/infrastructure/postgres"
+	"github.com/ancyloce/contelys-cloud-notifications/internal/interfaces/consumers"
+	"github.com/ancyloce/contelys-cloud-notifications/internal/interfaces/jobs"
+)
+
+const (
+	// consumerBackoff is how long the consumer waits before it hands over again an event whose
+	// acceptance failed, as while a lookup cannot be answered.
+	consumerBackoff = 2 * time.Second
+	// tokenTimeout bounds each request of a workload token from Identity.
+	tokenTimeout = 5 * time.Second
+	// recordWithin is the time that a run of the send job leaves itself, beside the check and the
+	// send deadline, to record the outcome.
+	recordWithin = 30 * time.Second
+	// stopWithin is how long a stopping instance waits for the runs of its send jobs to end.
+	stopWithin = 5 * time.Second
+	// meterName names Notifications' own instruments.
+	meterName = "github.com/ancyloce/contelys-cloud-notifications"
+)
+
+// work is what serve runs beside its health endpoints: the consumer of Organization Access's
+// organization family and the send jobs on River.
+type work struct {
+	jobs     postgres.Jobs
+	consumer *inbox.Consumer
+	logger   *slog.Logger
+}
+
+// newWork builds the consumer and the send jobs over the ledger, with the clients of the
+// neighbours that they ask through Edge's internal listener.
+func newWork(logger *slog.Logger, store *config.Store[settings], pool *pgxpool.Pool, ledger *postgres.Ledger, catalogue *templates.Catalogue) (*work, error) {
+	s := store.Current().Values
+	base, err := clients.Transport(s.TLS.Authority)
+	if err != nil {
+		return nil, err
+	}
+	holder, err := tokens.NewHolder(tokens.HolderOptions{
+		WorkloadTokens: strings.TrimSuffix(s.Internal.URL, "/") + "/identity/internal/v1/workload-tokens",
+		Client:         &http.Client{Transport: base, Timeout: tokenTimeout},
+		Deployable:     slug,
+		SecretFile:     s.Internal.SecretFile,
+		Logger:         logger,
+	})
+	if err != nil {
+		return nil, err
+	}
+	invitations, err := organizationaccess.New(s.Internal.URL, holder.Transport(organizationaccess.Slug, base))
+	if err != nil {
+		return nil, err
+	}
+
+	var mailer sending.Mailer
+	var deadline time.Duration
+	if s.emailEnabled() {
+		server, err := mailServer(s)
+		if err != nil {
+			return nil, err
+		}
+		mailer, deadline = server, server.Deadline()
+	}
+	sender := sending.New(ledger, invitations, mailer, catalogue, func() sending.Settings {
+		v := store.Current().Values
+		return sending.Settings{
+			EmailEnabled: v.emailEnabled(), Paused: v.Send.Paused, LinksBase: v.Links.Base,
+			Backoff: notifications.Backoff{Attempts: v.Send.Attempts, First: v.Send.Backoff.First, Longest: v.Send.Backoff.Longest},
+		}
+	}, logger)
+
+	// A run of the send job checks the recipient, with one more lookup after a 401 and a workload
+	// token for each, makes one send attempt within the send deadline and records its outcome.
+	// River rescues a run that took longer than its timeout only after the rescue time, which is
+	// therefore longer.
+	check := 2 * (tokenTimeout + organizationaccess.CallTimeout)
+	timeout := check + deadline + recordWithin
+	workers := river.NewWorkers()
+	jobs.Register(workers, sender, timeout)
+	client, err := jobqueue.New(pool, jobqueue.Options{
+		Workers: workers,
+		Queues: map[string]jobqueue.Queue{
+			river.QueueDefault: {Concurrency: 1},
+			sending.Queue:      {Concurrency: s.Send.Concurrency},
+		},
+		Periodic:    []jobqueue.Periodic{inbox.Purging(workers, pool)},
+		RescueAfter: timeout + time.Minute,
+		Logger:      logger,
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	skipped, err := otel.Meter(meterName).Int64Counter("notifications.events.skipped", metric.WithUnit("{event}"),
+		metric.WithDescription("The events of a subscribed family that Notifications does not use, by event type."))
+	if err != nil {
+		return nil, err
+	}
+	invitationsHandler := consumers.Invitations{
+		Decode: events.Organization,
+		Accept: acceptance.New(ledger, invitations, catalogue).InvitationIssued,
+		Record: postgres.NewRecorder(client).Record,
+		Skipped: func(ctx context.Context, eventType string) {
+			skipped.Add(ctx, 1, metric.WithAttributes(attribute.String("event.type", eventType)))
+		},
+		Logger: logger,
+	}
+	consumer, err := inbox.New(pool, inbox.Options{
+		Subscriber: slug, Subscription: consumers.InvitationsSubscription, Topic: consumers.OrganizationTopic,
+		Brokers: s.Kafka.Brokers, Backoff: consumerBackoff, Logger: logger,
+	}, invitationsHandler.Handle)
+	if err != nil {
+		return nil, err
+	}
+	return &work{jobs: client, consumer: consumer, logger: logger}, nil
+}
+
+// run works the send jobs and consumes the subscription until ctx ends. It then leaves the
+// consumer group, so that another instance takes the partitions at once, and lets the runs of the
+// send jobs end, within stopWithin.
+func (w *work) run(ctx context.Context) {
+	if err := w.jobs.Start(context.WithoutCancel(ctx)); err != nil {
+		w.logger.Error("the send jobs cannot start", "error", err)
+		return
+	}
+	w.consumer.Run(ctx)
+	stopping, cancel := context.WithTimeout(context.WithoutCancel(ctx), stopWithin)
+	defer cancel()
+	if err := w.jobs.Stop(stopping); err != nil {
+		w.logger.Warn("the send jobs did not stop in time", "error", err)
+	}
+}
