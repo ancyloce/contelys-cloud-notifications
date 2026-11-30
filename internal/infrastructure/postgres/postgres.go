@@ -10,6 +10,7 @@ import (
 	"io/fs"
 	"os"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -67,9 +68,15 @@ func CheckURL(url string) error {
 type Ledger struct {
 	pool    *pgxpool.Pool
 	queries *gen.Queries
-	// versions answers the readiness check on the migrations.
+	// versions answers the readiness check on the migrations, and migrated holds once every
+	// migration of the ledger and of the shared service library's tables applied in this process.
 	versions *goose.Provider
+	migrated atomic.Bool
 }
+
+// Migration creates or updates tables of the shared service library in the ledger's database, as
+// inbox.Migrate and jobqueue.Migrate do.
+type Migration func(context.Context, *pgxpool.Pool) error
 
 // NewLedger returns the ledger in pool. Its migrations run under goose's own version table and
 // advisory lock, apart from the tables that the shared service library migrates.
@@ -98,26 +105,46 @@ func (l *Ledger) provider() (*goose.Provider, error) {
 	return provider, nil
 }
 
-// Migrate applies the migrations that the database lacks, and tries again after each wait until
-// they apply or ctx ends. Instances that start together migrate one at a time, under goose's
-// advisory lock. It hands each failure to report.
-func (l *Ledger) Migrate(ctx context.Context, wait time.Duration, report func(error)) {
+// Migrate applies the migrations that the database lacks, then the library's migrations, and
+// tries all of them again after each wait until they apply or ctx ends. Instances that start
+// together migrate one at a time, under goose's advisory locks. It hands each failure to report,
+// and reports whether every migration applied.
+func (l *Ledger) Migrate(ctx context.Context, wait time.Duration, report func(error), library ...Migration) bool {
 	for {
-		provider, err := l.provider()
+		err := l.migrate(ctx, library)
 		if err == nil {
-			_, err = provider.Up(ctx)
-			_ = provider.Close()
+			l.migrated.Store(true)
+			return true
 		}
-		if err == nil || ctx.Err() != nil {
-			return
+		if ctx.Err() != nil {
+			return false
 		}
 		report(fmt.Errorf("postgres: migrations: %w", err))
 		select {
 		case <-ctx.Done():
-			return
+			return false
 		case <-time.After(wait):
 		}
 	}
+}
+
+// migrate applies the ledger's migrations once, and then each of the library's.
+func (l *Ledger) migrate(ctx context.Context, library []Migration) error {
+	provider, err := l.provider()
+	if err != nil {
+		return err
+	}
+	_, err = provider.Up(ctx)
+	_ = provider.Close()
+	if err != nil {
+		return err
+	}
+	for _, m := range library {
+		if err := m(ctx, l.pool); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // Readable reports whether the ledger can be read.
@@ -125,9 +152,13 @@ func (l *Ledger) Readable(ctx context.Context) error {
 	return l.queries.ReadLedger(ctx)
 }
 
-// Migrated reports whether the database holds every migration that this binary embeds. A newer
-// instance's migrations, which only expand the schema, leave an older instance ready.
+// Migrated reports whether the database holds every migration that this binary embeds, the
+// library's among them. A newer instance's migrations, which only expand the schema, leave an older
+// instance ready.
 func (l *Ledger) Migrated(ctx context.Context) error {
+	if !l.migrated.Load() {
+		return errors.New("postgres: the migrations have not applied yet")
+	}
 	current, target, err := l.versions.GetVersions(ctx)
 	if err != nil {
 		return fmt.Errorf("postgres: migrations: %w", err)

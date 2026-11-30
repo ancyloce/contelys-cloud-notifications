@@ -5,7 +5,7 @@
 package gen
 
 import (
-	"github.com/jackc/pgx/v5/pgtype"
+	"time"
 )
 
 type Audit struct {
@@ -14,11 +14,11 @@ type Audit struct {
 	Command    string
 	Arguments  []byte
 	Reason     string
-	RecordedAt pgtype.Timestamptz
+	RecordedAt time.Time
 }
 
 type Notification struct {
-	ID              pgtype.UUID
+	ID              string
 	Producer        string
 	EventID         string
 	EventType       string
@@ -27,30 +27,30 @@ type Notification struct {
 	TemplateLocale  string
 	TemplateDigest  string
 	Variables       []byte
-	AcceptedAt      pgtype.Timestamptz
+	AcceptedAt      time.Time
 }
 
 type NotificationDelivery struct {
-	ID             pgtype.UUID
-	NotificationID pgtype.UUID
+	ID             string
+	NotificationID string
 	RecipientKind  string
 	RecipientID    string
-	Address        pgtype.Text
+	Address        *string
 	Channel        string
 	State          string
 	Revision       int64
-	NextAttemptAt  pgtype.Timestamptz
-	ExpiresAt      pgtype.Timestamptz
+	NextAttemptAt  time.Time
+	ExpiresAt      time.Time
 }
 
 type SendAttempt struct {
-	NotificationDeliveryID pgtype.UUID
+	NotificationDeliveryID string
 	Attempt                int32
-	StartedAt              pgtype.Timestamptz
-	EndedAt                pgtype.Timestamptz
-	SmtpPhase              pgtype.Text
-	ReplyCode              pgtype.Int4
-	ReplyText              pgtype.Text
-	Outcome                pgtype.Text
-	MessageID              pgtype.Text
+	StartedAt              time.Time
+	EndedAt                *time.Time
+	SmtpPhase              *string
+	ReplyCode              *int32
+	ReplyText              *string
+	Outcome                *string
+	MessageID              *string
 }
