@@ -5,6 +5,7 @@ package scenario
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"strings"
 	"testing"
@@ -100,18 +101,16 @@ func (n *instance) write(t *testing.T, path string, content []byte) {
 // waitForLog waits until a line of the instance's log carries every one of parts.
 func (n *instance) waitForLog(t *testing.T, parts ...string) {
 	t.Helper()
-	deadline := time.Now().Add(30 * time.Second)
-	for {
+	poll(t, 30*time.Second, 200*time.Millisecond, func() (string, bool) {
 		for _, line := range strings.Split(logsOf(n.container), "\n") {
 			if containsAll(line, parts) {
-				return
+				return line, true
 			}
 		}
-		if time.Now().After(deadline) {
-			t.Fatalf("no log line carries %q:\n%s", parts, logsOf(n.container))
-		}
-		time.Sleep(200 * time.Millisecond)
-	}
+		return "", false
+	}, func(string) string {
+		return fmt.Sprintf("no log line carries %q:\n%s", parts, logsOf(n.container))
+	})
 }
 
 func containsAll(s string, parts []string) bool {

@@ -1,0 +1,15 @@
+# The client of the one operation of Organization Access that Notifications calls, the invitation
+# lookup, generated from Organization Access's contract in the contracts module (Notifications
+# ADR 0002). The contract refers to the shared problem body and to the shared operation, which
+# Notifications does not call, so both shared files map to this package.
+package: gen
+generate:
+  client: true
+  models: true
+output-options:
+  include-operation-ids:
+    - lookUpInvitation
+import-mapping:
+  ../shared/problem.yaml: "-"
+  ../shared/minimum-authority-version.yaml: "-"
+output: gen/organizationaccess.gen.go

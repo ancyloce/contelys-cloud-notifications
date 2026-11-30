@@ -1,7 +1,9 @@
 // Package mail is the only code of Notifications that talks to the mail server (spec, "Modules").
 // It reaches one configured server over TLS, through STARTTLS or implicitly, and verifies the
 // server's certificate against the public roots that the image carries and, where smtp.ca names
-// one, the installation's own authority. Plain SMTP happens only when smtp.tls says none.
+// one, the installation's own authority. Plain SMTP happens only when smtp.tls says none. It
+// submits one message to one envelope recipient for each send attempt, and it alone classifies
+// what the mail server answered, as one of the four outcomes of a send attempt.
 package mail
 
 import (
@@ -10,10 +12,14 @@ import (
 	"crypto/x509"
 	"errors"
 	"fmt"
+	"net/textproto"
 	"os"
 	"time"
 
 	gomail "github.com/wneessen/go-mail"
+
+	"github.com/ancyloce/contelys-cloud-notifications/internal/application/sending"
+	"github.com/ancyloce/contelys-cloud-notifications/internal/domain/notifications"
 )
 
 // TLSMode is how the connection to the mail server is encrypted: smtp.tls.
@@ -35,6 +41,21 @@ func ParseTLSMode(s string) (TLSMode, error) {
 	return "", errors.New("smtp.tls must be starttls, implicit or none")
 }
 
+// The SMTP phases that a send attempt records as the one it reached.
+const (
+	// phaseMessage is a message that could not be composed, which no mail server ever saw.
+	phaseMessage = "message"
+	phaseConnect = "connect"
+	phaseMail    = "mail"
+	phaseRcpt    = "rcpt"
+	phaseData    = "data"
+	phaseContent = "content"
+	// phaseEndOfData is the final reply after the content, which alone decides acceptance.
+	phaseEndOfData = "end-of-data"
+	// phaseReset is the RSET after an acceptance.
+	phaseReset = "reset"
+)
+
 // Server is the configured mail server.
 type Server struct {
 	Host string
@@ -42,8 +63,17 @@ type Server struct {
 	TLS  TLSMode
 	// Roots verify the server's certificate.
 	Roots *x509.CertPool
-	// Connect and Command bound the connection and each SMTP command.
-	Connect, Command time.Duration
+	// From is the envelope sender and the From address: smtp.from.
+	From string
+	// Connect bounds the TCP connection, Command its greeting, EHLO, STARTTLS and AUTH, and Content
+	// the submission of a message, from MAIL to the final reply and the QUIT after it.
+	Connect, Command, Content time.Duration
+}
+
+// Deadline is the longest that one send attempt talks to the mail server: the send deadline, the
+// sum of the three timeouts.
+func (s Server) Deadline() time.Duration {
+	return s.Connect + s.Command + s.Content
 }
 
 // Roots are the public roots of the image, with the authority in caFile added when it names one.
@@ -68,7 +98,7 @@ func Roots(caFile string) (*x509.CertPool, error) {
 // Reachable connects to the mail server, negotiates TLS as its mode says, verifying the server's
 // certificate, and quits without sending anything.
 func (s Server) Reachable(ctx context.Context) error {
-	client, err := s.client()
+	client, err := s.client(s.Command)
 	if err != nil {
 		return err
 	}
@@ -80,11 +110,128 @@ func (s Server) Reachable(ctx context.Context) error {
 	return client.Close()
 }
 
-// client is a go-mail client of the server. go-mail never sends again on its own.
-func (s Server) client() (*gomail.Client, error) {
+// Send makes one submission of e: a fresh message from From to e.To alone, over a connection of its
+// own with TLS as the mode requires, and reports what the mail server answered. go-mail gives a
+// client one timeout, which it applies to the whole handshake after the TCP connection and again
+// from MAIL on, and it ignores the context once connected. So one client of Command connects, and
+// one of Content submits over the same connection: a submission takes at most Deadline. Neither this
+// function nor go-mail sends again.
+func (s Server) Send(ctx context.Context, e sending.Email) notifications.Submission {
+	message := gomail.NewMsg()
+	message.SetMessageID()
+	submission := notifications.Submission{MessageID: message.GetMessageID()}
+	// A message that cannot be composed reaches no mail server, which therefore refused nothing for
+	// good: only a reply makes a refusal permanent.
+	if err := message.From(s.From); err != nil {
+		return refused(submission, phaseMessage, 0)
+	}
+	if err := message.To(e.To); err != nil {
+		return refused(submission, phaseMessage, 0)
+	}
+	message.Subject(e.Subject)
+	message.SetDate()
+	message.SetBodyString(gomail.TypeTextPlain, e.Text)
+	message.AddAlternativeString(gomail.TypeTextHTML, e.HTML)
+
+	connecting, err := s.client(s.Command)
+	if err != nil {
+		return refused(submission, phaseMessage, 0)
+	}
+	submitting, err := s.client(s.Content)
+	if err != nil {
+		return refused(submission, phaseMessage, 0)
+	}
+	dial, cancel := context.WithTimeout(ctx, s.Connect)
+	defer cancel()
+	connection, err := connecting.DialToSMTPClientWithContext(dial)
+	if err != nil {
+		// Nothing of the message was sent, so only a 5xx reply makes the refusal permanent.
+		return refused(submission, phaseConnect, replyCode(err))
+	}
+	// The QUIT after the submission decides nothing, so its failure is not reported.
+	defer func() { _ = submitting.CloseWithSMTPClient(connection) }()
+	return classify(submission, message, submitting.SendWithSMTPClient(connection, message))
+}
+
+// classify is what the submission of message came to, from the error that go-mail returned. Its
+// phase is the reason of go-mail's SendError, and its code the reply's. go-mail's error text names
+// the recipient, so it is never kept.
+func classify(submission notifications.Submission, message *gomail.Msg, err error) notifications.Submission {
+	if err == nil {
+		return accepted(submission, phaseEndOfData, message)
+	}
+	var sendErr *gomail.SendError
+	if !errors.As(err, &sendErr) {
+		// No phase is known, so the message may have been received: only a reply decides.
+		return uncertain(submission, phaseEndOfData)
+	}
+	switch sendErr.Reason {
+	case gomail.ErrSMTPReset:
+		// The final 250 after the content came before the RSET failed.
+		return accepted(submission, phaseReset, message)
+	case gomail.ErrSMTPDataClose:
+		if code := sendErr.ErrorCode(); code != 0 {
+			return refused(submission, phaseEndOfData, code)
+		}
+		// The content was sent and no reply came: a timeout or a disconnect.
+		return uncertain(submission, phaseEndOfData)
+	case gomail.ErrWriteContent:
+		// The content ended before its final dot, which the mail server needs to accept it.
+		return refused(submission, phaseContent, sendErr.ErrorCode())
+	case gomail.ErrSMTPMailFrom:
+		return refused(submission, phaseMail, sendErr.ErrorCode())
+	case gomail.ErrSMTPRcptTo:
+		return refused(submission, phaseRcpt, sendErr.ErrorCode())
+	case gomail.ErrSMTPData:
+		return refused(submission, phaseData, sendErr.ErrorCode())
+	case gomail.ErrConnCheck:
+		return refused(submission, phaseConnect, sendErr.ErrorCode())
+	default:
+		// go-mail could not compose the message for the server, which refused nothing by a reply.
+		return refused(submission, phaseMessage, sendErr.ErrorCode())
+	}
+}
+
+// refused is a refusal before the mail server accepted the message: permanent for a 5xx reply,
+// and temporary for a 4xx reply or none.
+func refused(s notifications.Submission, phase string, code int) notifications.Submission {
+	if code >= 500 {
+		return refusedPermanently(s, phase, code)
+	}
+	s.Outcome, s.Phase, s.ReplyCode = notifications.OutcomeRefusedTemporarily, phase, code
+	return s
+}
+
+func refusedPermanently(s notifications.Submission, phase string, code int) notifications.Submission {
+	s.Outcome, s.Phase, s.ReplyCode = notifications.OutcomeRefusedPermanently, phase, code
+	return s
+}
+
+func accepted(s notifications.Submission, phase string, message *gomail.Msg) notifications.Submission {
+	s.Outcome, s.Phase, s.ReplyCode, s.ReplyText = notifications.OutcomeAccepted, phase, 250, message.ServerResponse()
+	return s
+}
+
+func uncertain(s notifications.Submission, phase string) notifications.Submission {
+	s.Outcome, s.Phase = notifications.OutcomeUncertain, phase
+	return s
+}
+
+// replyCode is the code of the SMTP reply that err carries, or 0 when it carries none.
+func replyCode(err error) int {
+	var reply *textproto.Error
+	if errors.As(err, &reply) {
+		return reply.Code
+	}
+	return 0
+}
+
+// client is a go-mail client of the server, whose connection allows timeout for each exchange.
+// go-mail never sends again on its own.
+func (s Server) client(timeout time.Duration) (*gomail.Client, error) {
 	options := []gomail.Option{
 		gomail.WithPort(s.Port),
-		gomail.WithTimeout(s.Command),
+		gomail.WithTimeout(timeout),
 		gomail.WithTLSConfig(&tls.Config{RootCAs: s.Roots, ServerName: s.Host, MinVersion: tls.VersionTLS12}),
 	}
 	switch s.TLS {

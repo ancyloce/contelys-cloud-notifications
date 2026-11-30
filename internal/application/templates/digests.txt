@@ -1,0 +1,8 @@
+# The digest of every shipped template version and locale (Notifications ADR 0001), which the test
+# of the test target compares with the embedded files. A shipped version's files never change, so
+# no line here ever changes: a change of wording is a new version, with a line of its own. The
+# digest is SHA-256 over the version's files in name order, each as "<name> <length>\n" and its
+# bytes.
+#
+# <key>                  <version> <locale> <digest>
+organization.invitation 1 en sha256:1a2dfce4a621827d28886a275f63d6388771b4e39bdda412491a23320c930bcc

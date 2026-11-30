@@ -21,8 +21,11 @@ import (
 
 	"github.com/ancyloce/contelys-cloud-libs-service/config"
 	"github.com/ancyloce/contelys-cloud-libs-service/health"
+	"github.com/ancyloce/contelys-cloud-libs-service/inbox"
+	"github.com/ancyloce/contelys-cloud-libs-service/jobqueue"
 	"github.com/ancyloce/contelys-cloud-libs-service/telemetry"
 
+	"github.com/ancyloce/contelys-cloud-notifications/internal/application/templates"
 	"github.com/ancyloce/contelys-cloud-notifications/internal/infrastructure/clients"
 	"github.com/ancyloce/contelys-cloud-notifications/internal/infrastructure/clients/identity"
 	"github.com/ancyloce/contelys-cloud-notifications/internal/infrastructure/kafka"
@@ -55,7 +58,8 @@ func run(ctx context.Context, args []string, out io.Writer) int {
 	case "health":
 		return checkHealth(ctx, args[1:], out)
 	case "show", "list", "recover":
-		// The operator commands arrive with ticket T15 of Notifications' plan.
+		// The operator commands arrive in milestone M3 of Notifications' plan: show and list with
+		// ticket T15, recover with ticket T16.
 		fmt.Fprintf(out, "notifications %s: not built yet\n", args[0])
 		return 2
 	default:
@@ -115,13 +119,24 @@ func serve(ctx context.Context, args []string, out io.Writer) int {
 		logger.Error("the migrations cannot be read", "error", err)
 		return 1
 	}
-	go ledger.Migrate(ctx, migrationWait, func(err error) {
-		logger.Warn("the migrations wait", "error", err)
-	})
+	// The templates are embedded, so only a defective image fails to load them; it then never
+	// reports ready and neither consumes nor sends.
+	catalogue, templatesErr := templates.Load()
+	if templatesErr != nil {
+		logger.Error("the templates cannot be loaded", "error", templatesErr)
+	}
+	var consumerAndJobs *consumerAndJobs
+	if templatesErr == nil {
+		if consumerAndJobs, err = newConsumerAndJobs(logger, store, pool, ledger, catalogue); err != nil {
+			logger.Error("the consumer and the send jobs cannot be configured", "error", err)
+			return 1
+		}
+	}
 
 	checks := []health.Check{
 		{Name: "database", Required: true, Run: ledger.Readable},
 		{Name: "migrations", Required: true, Run: ledger.Migrated},
+		{Name: "templates", Required: true, Run: func(context.Context) error { return templatesErr }},
 	}
 	signals, err := neighbourSignals(ctx, logger, s)
 	if err != nil {
@@ -133,7 +148,24 @@ func serve(ctx context.Context, args []string, out io.Writer) int {
 		snapshot := store.Current()
 		return snapshot.Revision, snapshot.Digest
 	}, checks...)
-	return listen(ctx, logger, s, handler)
+
+	// The consumer and the send jobs start once the ledger's, the inbox's and River's migrations
+	// have applied, and stop before serve returns.
+	working, stopWork := context.WithCancel(ctx)
+	worked := make(chan struct{})
+	go func() {
+		defer close(worked)
+		migrated := ledger.Migrate(working, migrationWait, func(err error) {
+			logger.Warn("the migrations wait", "error", err)
+		}, inbox.Migrate, jobqueue.Migrate)
+		if migrated && consumerAndJobs != nil {
+			consumerAndJobs.run(working)
+		}
+	}()
+	code := listen(ctx, logger, s, handler)
+	stopWork()
+	<-worked
+	return code
 }
 
 // neighbourSignals are the readiness signals of Kafka, Identity and the mail server, which never
@@ -192,8 +224,8 @@ func mailServer(s settings) (mail.Server, error) {
 		return mail.Server{}, err
 	}
 	return mail.Server{
-		Host: s.SMTP.Host, Port: s.SMTP.Port, TLS: mode, Roots: roots,
-		Connect: s.SMTP.Timeouts.Connect, Command: s.SMTP.Timeouts.Command,
+		Host: s.SMTP.Host, Port: s.SMTP.Port, TLS: mode, Roots: roots, From: s.SMTP.From,
+		Connect: s.SMTP.Timeouts.Connect, Command: s.SMTP.Timeouts.Command, Content: s.SMTP.Timeouts.Content,
 	}, nil
 }
 

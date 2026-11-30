@@ -1,0 +1,162 @@
+// Package notifications is Notifications' domain: notifications, their notification deliveries and
+// send attempts, the states of a notification delivery and the rules between them (spec, "States of a
+// notification delivery" and "Sending").
+package notifications
+
+import (
+	"crypto/rand"
+	"errors"
+	"fmt"
+	"time"
+)
+
+// State is the state of a notification delivery.
+type State string
+
+const (
+	// Ready waits for a send attempt at its due time.
+	Ready State = "READY"
+	// Sending has a send attempt in progress.
+	Sending State = "SENDING"
+	// Accepted is final: the mail server accepted the message with its final reply after the content.
+	Accepted State = "ACCEPTED"
+	// Refused is final: the mail server refused permanently, or the attempts ran out.
+	Refused State = "REFUSED"
+	// Uncertain is an uncertain send: a send attempt ended without a reply that decides it.
+	Uncertain State = "UNCERTAIN"
+	// Suppressed is final: the recipient may not receive the email.
+	Suppressed State = "SUPPRESSED"
+	// Expired is final: its expiry passed before a send attempt began, or email is switched off.
+	Expired State = "EXPIRED"
+)
+
+// RecipientKind says what a recipient's identifier names.
+type RecipientKind string
+
+const (
+	// Principal is a principal of Identity, whose address Identity's lookup answers.
+	Principal RecipientKind = "PRINCIPAL"
+	// Invitation is an invitation of Organization Access, whose address its invitation lookup answers.
+	Invitation RecipientKind = "INVITATION"
+)
+
+// Recipient is who a notification delivery is for, by the identifier that its owner gives it.
+type Recipient struct {
+	Kind RecipientKind
+	ID   string
+}
+
+// Template names the template version and locale that a notification froze, with the digest of
+// its files.
+type Template struct {
+	Key     string
+	Version int
+	Locale  string
+	Digest  string
+}
+
+// Notification is what Notifications made of one event: the event's identity, the template and the
+// variables it froze, and one notification delivery for each recipient.
+type Notification struct {
+	ID string
+	// Producer is the event's ce_source, and EventID its ce_id, which together identify it.
+	Producer, EventID, EventType string
+	Template                     Template
+	// Variables are the values that the template allows, frozen when the event was accepted.
+	Variables              map[string]string
+	AcceptedAt             time.Time
+	NotificationDeliveries []NotificationDelivery
+}
+
+// NotificationDelivery is one recipient of a notification on the email channel.
+type NotificationDelivery struct {
+	ID        string
+	Recipient Recipient
+	// Address is frozen when the event is accepted and never replaced. A delivery that may not be
+	// sent keeps none.
+	Address  string
+	State    State
+	Revision int64
+	// NextAttemptAt is when the next send attempt is due, and ExpiresAt when the delivery may no
+	// longer be sent.
+	NextAttemptAt, ExpiresAt time.Time
+}
+
+// InvitationLookup is what Organization Access answers for an invitation: the invited person's address,
+// whether the invitation is still pending and unexpired, the organization's name and the role
+// offered.
+type InvitationLookup struct {
+	Address          string
+	Valid            bool
+	OrganizationName string
+	Role             string
+}
+
+// ErrUnknownRecipient is a recipient that its owner does not know, such as an invitation that the
+// invitation lookup answers with 404. It may not receive the email.
+var ErrUnknownRecipient = errors.New("the recipient is unknown to its owner")
+
+// Outcome is what one send attempt came to, as the mail module alone classifies it.
+type Outcome string
+
+const (
+	// OutcomeAccepted is the final 250 after the content.
+	OutcomeAccepted Outcome = "ACCEPTED"
+	// OutcomeRefusedTemporarily is no connection, a refusal before the content was sent, or a 4xx
+	// reply to the content.
+	OutcomeRefusedTemporarily Outcome = "REFUSED_TEMPORARILY"
+	// OutcomeRefusedPermanently is a 5xx reply at any point.
+	OutcomeRefusedPermanently Outcome = "REFUSED_PERMANENTLY"
+	// OutcomeUncertain is a timeout or a disconnect after the content was sent, before a final reply.
+	OutcomeUncertain Outcome = "UNCERTAIN"
+)
+
+// Submission is the evidence of one send attempt: its outcome, the SMTP phase it reached, the
+// reply code and text it received, if any, and the Message-ID of the message.
+type Submission struct {
+	Outcome   Outcome
+	Phase     string
+	ReplyCode int
+	ReplyText string
+	MessageID string
+}
+
+// Backoff is how often a notification delivery is tried after temporary refusals, and how long it
+// waits in between: send.attempts and send.backoff.
+type Backoff struct {
+	Attempts       int
+	First, Longest time.Duration
+}
+
+// After is the state of a notification delivery whose attempt-th send attempt ended with outcome,
+// and, when it is Ready again, how long it waits before the next send attempt. The waits double
+// from backoff.First up to backoff.Longest.
+func After(outcome Outcome, attempt int, backoff Backoff) (State, time.Duration) {
+	switch outcome {
+	case OutcomeAccepted:
+		return Accepted, 0
+	case OutcomeRefusedTemporarily:
+		if attempt >= backoff.Attempts {
+			return Refused, 0
+		}
+		wait := backoff.First
+		for i := 1; i < attempt && wait < backoff.Longest; i++ {
+			wait *= 2
+		}
+		return Ready, min(wait, backoff.Longest)
+	case OutcomeRefusedPermanently:
+		return Refused, 0
+	default:
+		// Only a reply decides; anything else is never resent.
+		return Uncertain, 0
+	}
+}
+
+// NewID returns a new random identifier, a UUID of version 4.
+func NewID() string {
+	var b [16]byte
+	_, _ = rand.Read(b[:]) // crypto/rand.Read never fails
+	b[6] = b[6]&0x0f | 0x40
+	b[8] = b[8]&0x3f | 0x80
+	return fmt.Sprintf("%x-%x-%x-%x-%x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
+}

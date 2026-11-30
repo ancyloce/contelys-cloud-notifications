@@ -39,8 +39,9 @@ const sharedLibrary = "github.com/ancyloce/contelys-cloud-libs-service"
 // "Layers" gives its kind. A library that Notifications adds is placed here, in its layer, with the
 // ticket that adds it.
 var outside = map[string][]string{
-	// The event consumers and the jobs sit behind the shared library's inbox and River setup.
-	"interfaces": {sharedLibrary},
+	// The event consumers sit behind the shared library's inbox. River is the framework of the job
+	// handlers, as in Identity's check (T06).
+	"interfaces": {sharedLibrary, "github.com/riverqueue/river"},
 	// The drivers, the clients of infrastructure products and generated client code.
 	"infrastructure": {
 		sharedLibrary,
@@ -85,9 +86,8 @@ func TestEveryImportPointsInward(t *testing.T) {
 			}
 		}
 	}
-	// A check that finds no package of a layer would pass by checking nothing. Notifications has
-	// no interfaces/ package until its first consumer.
-	if checked["application"] == 0 || checked["infrastructure"] == 0 {
+	// A check that finds no package of a layer would pass by checking nothing.
+	if slices.ContainsFunc(layers, func(layer string) bool { return checked[layer] == 0 }) {
 		t.Errorf("the check found the packages %v of each layer, which leaves out a layer that Notifications has", checked)
 	}
 }
