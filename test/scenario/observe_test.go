@@ -53,16 +53,14 @@ func holds(line logLine, attributes []string) bool {
 // waitLogged waits until the instance's log holds a line that logged finds, and returns it.
 func (n *instance) waitLogged(t *testing.T, msg string, attributes ...string) logLine {
 	t.Helper()
-	deadline := time.Now().Add(observeFor)
-	for {
+	return poll(t, observeFor, 200*time.Millisecond, func() (logLine, bool) {
 		if lines := n.logged(t, msg, attributes...); len(lines) > 0 {
-			return lines[0]
+			return lines[0], true
 		}
-		if time.Now().After(deadline) {
-			t.Fatalf("the log never held %q with %v", msg, attributes)
-		}
-		time.Sleep(200 * time.Millisecond)
-	}
+		return nil, false
+	}, func(logLine) string {
+		return fmt.Sprintf("the log never held %q with %v", msg, attributes)
+	})
 }
 
 // mailAddress is an address as Mailpit's API gives it.
@@ -107,16 +105,12 @@ func messagesTo(t *testing.T, address string) []mailMessage {
 // waitMessagesTo waits until Mailpit holds at least count messages for address, and returns them.
 func waitMessagesTo(t *testing.T, address string, count int) []mailMessage {
 	t.Helper()
-	deadline := time.Now().Add(observeFor)
-	for {
-		if messages := messagesTo(t, address); len(messages) >= count {
-			return messages
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("Mailpit never held %d messages for %s", count, address)
-		}
-		time.Sleep(500 * time.Millisecond)
-	}
+	return poll(t, observeFor, 500*time.Millisecond, func() ([]mailMessage, bool) {
+		messages := messagesTo(t, address)
+		return messages, len(messages) >= count
+	}, func([]mailMessage) string {
+		return fmt.Sprintf("Mailpit never held %d messages for %s", count, address)
+	})
 }
 
 // mailpitAPI reads path of Mailpit's API into answer.

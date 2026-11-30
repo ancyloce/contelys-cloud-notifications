@@ -268,17 +268,12 @@ func (n *instance) readiness(t *testing.T) readiness {
 // returns the last answer.
 func (n *instance) eventually(t *testing.T, what string, done func(readiness) bool) readiness {
 	t.Helper()
-	deadline := time.Now().Add(30 * time.Second)
-	for {
+	return poll(t, 30*time.Second, 200*time.Millisecond, func() (readiness, bool) {
 		answer := n.readiness(t)
-		if done(answer) {
-			return answer
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("%s: the last readiness answer was %+v", what, answer)
-		}
-		time.Sleep(200 * time.Millisecond)
-	}
+		return answer, done(answer)
+	}, func(last readiness) string {
+		return fmt.Sprintf("%s: the last readiness answer was %+v", what, last)
+	})
 }
 
 // stays asks the instance until d has passed, and returns the first answer that is ready, or the
