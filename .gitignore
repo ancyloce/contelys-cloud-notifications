@@ -8,5 +8,3 @@
 go.work
 go.work.sum
 
-# Executables are never committed (layout standard, "Dependencies").
-notifications
