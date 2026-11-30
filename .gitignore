@@ -7,3 +7,6 @@
 # Go workspace files are never committed (layout standard, "Dependencies").
 go.work
 go.work.sum
+
+# Executables are never committed (layout standard, "Dependencies").
+notifications
