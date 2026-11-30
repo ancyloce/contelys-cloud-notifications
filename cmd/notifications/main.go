@@ -58,7 +58,8 @@ func run(ctx context.Context, args []string, out io.Writer) int {
 	case "health":
 		return checkHealth(ctx, args[1:], out)
 	case "show", "list", "recover":
-		// The operator commands arrive with ticket T15 of Notifications' plan.
+		// The operator commands arrive in milestone M3 of Notifications' plan: show and list with
+		// ticket T15, recover with ticket T16.
 		fmt.Fprintf(out, "notifications %s: not built yet\n", args[0])
 		return 2
 	default:
@@ -124,9 +125,9 @@ func serve(ctx context.Context, args []string, out io.Writer) int {
 	if templatesErr != nil {
 		logger.Error("the templates cannot be loaded", "error", templatesErr)
 	}
-	var worker *work
+	var consumerAndJobs *consumerAndJobs
 	if templatesErr == nil {
-		if worker, err = newWork(logger, store, pool, ledger, catalogue); err != nil {
+		if consumerAndJobs, err = newConsumerAndJobs(logger, store, pool, ledger, catalogue); err != nil {
 			logger.Error("the consumer and the send jobs cannot be configured", "error", err)
 			return 1
 		}
@@ -157,8 +158,8 @@ func serve(ctx context.Context, args []string, out io.Writer) int {
 		migrated := ledger.Migrate(working, migrationWait, func(err error) {
 			logger.Warn("the migrations wait", "error", err)
 		}, inbox.Migrate, jobqueue.Migrate)
-		if migrated && worker != nil {
-			worker.run(working)
+		if migrated && consumerAndJobs != nil {
+			consumerAndJobs.run(working)
 		}
 	}()
 	code := listen(ctx, logger, s, handler)

@@ -45,17 +45,18 @@ const (
 	meterName = "github.com/ancyloce/contelys-cloud-notifications"
 )
 
-// work is what serve runs beside its health endpoints: the consumer of Organization Access's
-// organization family and the send jobs on River.
-type work struct {
+// consumerAndJobs is what serve runs beside its health endpoints once the migrations have applied:
+// the inbox consumer of Organization Access's organization family and the River client of the send
+// jobs, which it starts and stops together.
+type consumerAndJobs struct {
 	jobs     postgres.Jobs
 	consumer *inbox.Consumer
 	logger   *slog.Logger
 }
 
-// newWork builds the consumer and the send jobs over the ledger, with the clients of the
+// newConsumerAndJobs builds the consumer and the send jobs over the ledger, with the clients of the
 // neighbours that they ask through Edge's internal listener.
-func newWork(logger *slog.Logger, store *config.Store[settings], pool *pgxpool.Pool, ledger *postgres.Ledger, catalogue *templates.Catalogue) (*work, error) {
+func newConsumerAndJobs(logger *slog.Logger, store *config.Store[settings], pool *pgxpool.Pool, ledger *postgres.Ledger, catalogue *templates.Catalogue) (*consumerAndJobs, error) {
 	s := store.Current().Values
 	base, err := clients.Transport(s.TLS.Authority)
 	if err != nil {
@@ -136,21 +137,21 @@ func newWork(logger *slog.Logger, store *config.Store[settings], pool *pgxpool.P
 	if err != nil {
 		return nil, err
 	}
-	return &work{jobs: client, consumer: consumer, logger: logger}, nil
+	return &consumerAndJobs{jobs: client, consumer: consumer, logger: logger}, nil
 }
 
 // run works the send jobs and consumes the subscription until ctx ends. It then leaves the
 // consumer group, so that another instance takes the partitions at once, and lets the runs of the
 // send jobs end, within stopWithin.
-func (w *work) run(ctx context.Context) {
-	if err := w.jobs.Start(context.WithoutCancel(ctx)); err != nil {
-		w.logger.Error("the send jobs cannot start", "error", err)
+func (c *consumerAndJobs) run(ctx context.Context) {
+	if err := c.jobs.Start(context.WithoutCancel(ctx)); err != nil {
+		c.logger.Error("the send jobs cannot start", "error", err)
 		return
 	}
-	w.consumer.Run(ctx)
+	c.consumer.Run(ctx)
 	stopping, cancel := context.WithTimeout(context.WithoutCancel(ctx), stopWithin)
 	defer cancel()
-	if err := w.jobs.Stop(stopping); err != nil {
-		w.logger.Warn("the send jobs did not stop in time", "error", err)
+	if err := c.jobs.Stop(stopping); err != nil {
+		c.logger.Warn("the send jobs did not stop in time", "error", err)
 	}
 }
