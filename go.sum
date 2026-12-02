@@ -9,8 +9,8 @@ github.com/Microsoft/go-winio v0.6.4/go.mod h1:1xl5JXG4ze/m74GH6Dc4Mwxfc3VL5siRV
 github.com/RaveNoX/go-jsoncommentstrip v1.0.0/go.mod h1:78ihd09MekBnJnxpICcwzCMzGrKSKYe4AqU6PDYYpjk=
 github.com/ancyloce/contelys-cloud-contracts v0.1.0 h1:LdhdmNKKBONJNihTG2sff5wB33S8ptbpe4+EY0i67Rw=
 github.com/ancyloce/contelys-cloud-contracts v0.1.0/go.mod h1:zdAGFTqqysc2hXacimYD8VD4R8qz6OX2dy5zOG4idIg=
-github.com/ancyloce/contelys-cloud-libs-service v0.1.1-0.20261129013837-96022ceaeac5 h1:SminyeHecVgBGhIAII95vrAnJUDQQvfP9M8PJM5kULk=
-github.com/ancyloce/contelys-cloud-libs-service v0.1.1-0.20261129013837-96022ceaeac5/go.mod h1:aB5aSIPhZqQXrbx/W92MtsAr6q/X3P6SjQgvLcYhBn4=
+github.com/ancyloce/contelys-cloud-libs-service v0.1.1 h1:unmtUOPR4hj62sVIUqVdhMtVTpfHApnjFSBKkgjHQKU=
+github.com/ancyloce/contelys-cloud-libs-service v0.1.1/go.mod h1:aB5aSIPhZqQXrbx/W92MtsAr6q/X3P6SjQgvLcYhBn4=
 github.com/apapsch/go-jsonmerge/v2 v2.0.0 h1:axGnT1gRIfimI7gJifB699GoE/oq+F2MU7Dml6nw9rQ=
 github.com/apapsch/go-jsonmerge/v2 v2.0.0/go.mod h1:lvDnEdqiQrp0O42VQGgmlKpxL1AP2+08jFMw88y4klk=
 github.com/bmatcuk/doublestar v1.1.1/go.mod h1:UD6OnuiIn0yFxxA2le/rnRU1G4RaI4UvFv1sNto9p6w=
