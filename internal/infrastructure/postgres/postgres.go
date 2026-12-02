@@ -25,8 +25,13 @@ import (
 //go:embed migrations/*.sql
 var migrations embed.FS
 
-// poolSize is the most connections that one instance opens (ADR 0036).
-const poolSize = 10
+// budget is the most connections that one instance opens to its database (ADR 0036). River listens
+// for its jobs on listener connections, one, which it takes out of the pool for good, so the pool
+// holds that many fewer, as Identity's does.
+const (
+	budget   = 10
+	listener = 1
+)
 
 // Open returns a pool of the database at url, which must hold no password. Every new connection
 // reads the password from passwordFile (ADR 0020), so the instance starts without its database or
@@ -39,7 +44,7 @@ func Open(ctx context.Context, url, passwordFile string) (*pgxpool.Pool, error) 
 	if err != nil {
 		return nil, errors.New("postgres: database.url is not a PostgreSQL URL")
 	}
-	config.MaxConns = poolSize
+	config.MaxConns = budget - listener
 	config.BeforeConnect = func(_ context.Context, conn *pgx.ConnConfig) error {
 		password, err := os.ReadFile(passwordFile)
 		if err != nil {
