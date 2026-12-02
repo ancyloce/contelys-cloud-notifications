@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"fmt"
 	"testing"
 	"time"
 
@@ -27,15 +28,20 @@ type event struct {
 	occurred   time.Time
 	// headers replace the CloudEvents headers by name, and an empty value removes one, for the
 	// records that a scenario sends to the dead letters.
-	headers map[string]string
+	headers  map[string]string
+	rawValue []byte
 }
 
 // record is the Kafka record of the event.
 func (e event) record(t *testing.T) *kgo.Record {
 	t.Helper()
-	value, err := proto.Marshal(e.message)
-	if err != nil {
-		t.Fatal(err)
+	value := e.rawValue
+	if value == nil {
+		var err error
+		value, err = proto.Marshal(e.message)
+		if err != nil {
+			t.Fatal(err)
+		}
 	}
 	if e.id == "" {
 		e.id = uuid.NewString()
@@ -78,18 +84,148 @@ func newTraceparent(t *testing.T) string {
 	return "00-" + hex.EncodeToString(ids[:16]) + "-" + hex.EncodeToString(ids[16:]) + "-01"
 }
 
-// publish publishes the events, in order, and waits until Kafka has them.
-func publish(t *testing.T, events ...event) {
+// publish publishes the events, in order, waits until Kafka has them, and returns their records
+// with the partition and offset where Kafka stored each.
+func publish(t *testing.T, events ...event) []*kgo.Record {
 	t.Helper()
-	client := kafkaClient(t)
 	var records []*kgo.Record
 	for _, e := range events {
 		records = append(records, e.record(t))
 	}
+	produce(t, kafkaClient(t), records)
+	return records
+}
+
+// publishToEachPartition publishes the event once to each partition of its topic, as a producer
+// that publishes it again under another key would.
+func publishToEachPartition(t *testing.T, e event, partitions int32) {
+	t.Helper()
+	var records []*kgo.Record
+	for partition := range partitions {
+		record := e.record(t)
+		record.Partition = partition
+		records = append(records, record)
+	}
+	produce(t, kafkaClient(t, kgo.RecordPartitioner(kgo.ManualPartitioner())), records)
+}
+
+func produce(t *testing.T, client *kgo.Client, records []*kgo.Record) {
+	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	if err := client.ProduceSync(ctx, records...).FirstErr(); err != nil {
 		t.Fatalf("publish: %v", err)
+	}
+}
+
+// invitationsGroup is the consumer group of Notifications' subscription "invitations".
+const invitationsGroup = "notifications.invitations"
+
+// waitGroup waits until the consumer group is in state with members members, each of which holds
+// at least one partition of the organization topic.
+func waitGroup(t *testing.T, state string, members int) {
+	t.Helper()
+	poll(t, observeFor, 200*time.Millisecond, func() ([]int, bool) {
+		request := kmsg.NewPtrDescribeGroupsRequest()
+		request.Groups = []string{invitationsGroup}
+		response, err := request.RequestWith(context.Background(), kafkaClient(t))
+		if err != nil || len(response.Groups) != 1 {
+			return nil, false
+		}
+		group := response.Groups[0]
+		var held []int
+		for _, member := range group.Members {
+			var assignment kmsg.ConsumerMemberAssignment
+			if assignment.ReadFrom(member.MemberAssignment) != nil {
+				return nil, false
+			}
+			partitions := 0
+			for _, topic := range assignment.Topics {
+				if topic.Topic == organizationTopic {
+					partitions += len(topic.Partitions)
+				}
+			}
+			if partitions == 0 {
+				return held, false
+			}
+			held = append(held, partitions)
+		}
+		return held, group.State == state && len(group.Members) == members
+	}, func(last []int) string {
+		return fmt.Sprintf("the group %s never was %s with %d members holding partitions: %v", invitationsGroup, state, members, last)
+	})
+}
+
+// topicID is the ID that Kafka gave the topic.
+func topicID(t *testing.T, name string) [16]byte {
+	t.Helper()
+	request := kmsg.NewPtrMetadataRequest()
+	topic := kmsg.NewMetadataRequestTopic()
+	topic.Topic = &name
+	request.Topics = append(request.Topics, topic)
+	response, err := request.RequestWith(context.Background(), kafkaClient(t))
+	if err != nil || len(response.Topics) != 1 || response.Topics[0].ErrorCode != 0 {
+		t.Fatalf("the ID of topic %s: %v %+v", name, err, response)
+	}
+	return response.Topics[0].TopicID
+}
+
+// committedOffset is the offset that the consumer group committed for record's partition: the
+// next record that the group reads there.
+func committedOffset(t *testing.T, record *kgo.Record) int64 {
+	t.Helper()
+	request := kmsg.NewPtrOffsetFetchRequest()
+	group := kmsg.NewOffsetFetchRequestGroup()
+	group.Group = invitationsGroup
+	topic := kmsg.NewOffsetFetchRequestGroupTopic()
+	topic.Topic, topic.TopicID, topic.Partitions = record.Topic, topicID(t, record.Topic), []int32{record.Partition}
+	group.Topics = append(group.Topics, topic)
+	request.Groups = append(request.Groups, group)
+	response, err := request.RequestWith(context.Background(), kafkaClient(t))
+	if err != nil {
+		t.Fatalf("the offsets of %s: %v", invitationsGroup, err)
+	}
+	for _, group := range response.Groups {
+		for _, topic := range group.Topics {
+			for _, partition := range topic.Partitions {
+				if partition.Partition == record.Partition && partition.ErrorCode == 0 {
+					return partition.Offset
+				}
+			}
+		}
+	}
+	t.Fatalf("%s committed no offset for partition %d", invitationsGroup, record.Partition)
+	return 0
+}
+
+// rewind commits record's own offset for the consumer group, which must be empty, so that the next
+// consumer reads record again: what a stop after the acceptance commit and before the offset
+// commit leaves.
+func rewind(t *testing.T, record *kgo.Record) {
+	t.Helper()
+	waitGroup(t, "Empty", 0)
+	request := kmsg.NewPtrOffsetCommitRequest()
+	request.Group, request.Generation = invitationsGroup, -1
+	topic := kmsg.NewOffsetCommitRequestTopic()
+	// Kafka 4 names the topic of an offset commit by its ID.
+	topic.Topic, topic.TopicID = record.Topic, topicID(t, record.Topic)
+	partition := kmsg.NewOffsetCommitRequestTopicPartition()
+	partition.Partition, partition.Offset, partition.LeaderEpoch = record.Partition, record.Offset, -1
+	topic.Partitions = append(topic.Partitions, partition)
+	request.Topics = append(request.Topics, topic)
+	response, err := request.RequestWith(context.Background(), kafkaClient(t))
+	if err != nil {
+		t.Fatalf("rewind %s: %v", invitationsGroup, err)
+	}
+	for _, topic := range response.Topics {
+		for _, partition := range topic.Partitions {
+			if partition.ErrorCode != 0 {
+				t.Fatalf("rewind %s partition %d: error code %d", invitationsGroup, partition.Partition, partition.ErrorCode)
+			}
+		}
+	}
+	if got := committedOffset(t, record); got != record.Offset {
+		t.Fatalf("the rewind left %s at offset %d of partition %d, not %d", invitationsGroup, got, record.Partition, record.Offset)
 	}
 }
 
@@ -112,9 +248,9 @@ func createTopic(t *testing.T, name string, partitions int32) {
 }
 
 // kafkaClient is a client of the run's Kafka, through its listener for this process.
-func kafkaClient(t *testing.T) *kgo.Client {
+func kafkaClient(t *testing.T, options ...kgo.Opt) *kgo.Client {
 	t.Helper()
-	client, err := kgo.NewClient(kgo.SeedBrokers(env.kafkaBrokers))
+	client, err := kgo.NewClient(append([]kgo.Opt{kgo.SeedBrokers(env.kafkaBrokers)}, options...)...)
 	if err != nil {
 		t.Fatal(err)
 	}

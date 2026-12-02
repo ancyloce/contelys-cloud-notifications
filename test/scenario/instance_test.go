@@ -60,8 +60,9 @@ func newDatabase(t *testing.T) string {
 	return name
 }
 
-// admin runs statement in the scenario's database as its owner.
-func admin(t *testing.T, database, statement string) {
+// admin runs statement in the scenario's database as its owner, and returns how many rows it
+// changed.
+func admin(t *testing.T, database, statement string, args ...any) int64 {
 	t.Helper()
 	ctx := context.Background()
 	config, err := pgx.ParseConfig(env.admin)
@@ -74,9 +75,11 @@ func admin(t *testing.T, database, statement string) {
 		t.Fatal(err)
 	}
 	defer conn.Close(ctx)
-	if _, err := conn.Exec(ctx, statement); err != nil {
+	tag, err := conn.Exec(ctx, statement, args...)
+	if err != nil {
 		t.Fatalf("%s: %v", statement, err)
 	}
+	return tag.RowsAffected()
 }
 
 // database is the name of the scenario's database, which the defaults created.
@@ -110,8 +113,8 @@ func defaults(t *testing.T) settings {
 		"kafka":    map[string]any{"brokers": []string{kafkaHost + ":9092"}},
 		"internal": map[string]any{"url": "https://" + hostGateway + ":1", "secret_file": secretsDir + "/workload-secret"},
 		"smtp": map[string]any{
-			"host":     mailpitHost,
-			"port":     1025,
+			"host":     hostGateway,
+			"port":     env.smtpProxy.port(),
 			"tls":      "starttls",
 			"ca":       configDir + "/smtp-ca.crt",
 			"from":     "notifications@example.test",
@@ -199,6 +202,37 @@ func run(t *testing.T, s settings, ready wait.Strategy, omit ...string) *instanc
 		}
 	})
 	return n
+}
+
+// rewriteConfig applies a live configuration change to an already-running container.
+func rewriteConfig(t *testing.T, n *instance, s settings) {
+	t.Helper()
+	config, err := yaml.Marshal(map[string]any(s))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := n.container.CopyToContainer(context.Background(), config, configDir+"/config.yaml", 0o644); err != nil {
+		t.Fatalf("rewrite Notifications config: %v", err)
+	}
+}
+
+// stopInstance stops the instance as an orchestrator does, with SIGTERM and time to stop, and
+// removes its container. Its database stays.
+func stopInstance(t *testing.T, n *instance) {
+	t.Helper()
+	if err := testcontainers.TerminateContainer(n.container); err != nil {
+		t.Fatalf("stop Notifications: %v", err)
+	}
+}
+
+// killInstance stops the instance as a crash does: Docker sends SIGKILL right after SIGTERM, so
+// nothing that waits on the network ends before the process does. Its log stays readable.
+func killInstance(t *testing.T, n *instance) {
+	t.Helper()
+	noGrace := time.Duration(0)
+	if err := n.container.Stop(context.Background(), &noGrace); err != nil {
+		t.Fatalf("kill Notifications: %v", err)
+	}
 }
 
 func logsOf(c *testcontainers.DockerContainer) string {

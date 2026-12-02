@@ -3,9 +3,11 @@
 package scenario
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"strings"
@@ -48,6 +50,32 @@ func holds(line logLine, attributes []string) bool {
 		}
 	}
 	return true
+}
+
+// waitLoggedTimes waits until the instance's log holds count lines that logged finds.
+func (n *instance) waitLoggedTimes(t *testing.T, count int, msg string, attributes ...string) {
+	t.Helper()
+	poll(t, observeFor, 200*time.Millisecond, func() ([]logLine, bool) {
+		lines := n.logged(t, msg, attributes...)
+		return lines, len(lines) >= count
+	}, func(last []logLine) string {
+		return fmt.Sprintf("the log held %q with %v %d times, not %d", msg, attributes, len(last), count)
+	})
+}
+
+// notLogged fails the scenario if the instance's log holds a line that logged finds.
+func (n *instance) notLogged(t *testing.T, msg string, attributes ...string) {
+	t.Helper()
+	if lines := n.logged(t, msg, attributes...); len(lines) > 0 {
+		t.Fatalf("the log holds %q with %v: %v", msg, attributes, lines)
+	}
+}
+
+// notificationDeliveryOf waits until the instance accepted the event and returns its notification
+// delivery.
+func (n *instance) notificationDeliveryOf(t *testing.T, e event) string {
+	t.Helper()
+	return fmt.Sprint(n.waitLogged(t, "a notification was accepted", "event_id", e.id)["notification_delivery"])
 }
 
 // waitLogged waits until the instance's log holds a line that logged finds, and returns it.
@@ -116,12 +144,56 @@ func waitMessagesTo(t *testing.T, address string, count int) []mailMessage {
 // mailpitAPI reads path of Mailpit's API into answer.
 func mailpitAPI(t *testing.T, path string, answer any) {
 	t.Helper()
+	mailpitRequest(t, http.MethodGet, path, nil, answer)
+}
+
+// chaosTrigger is one of Mailpit's chaos triggers: the reply code it gives, and the percentage of
+// commands that get it.
+type chaosTrigger struct{ ErrorCode, Probability int }
+
+// refuseAtMail makes Mailpit refuse every MAIL command with code, by its chaos trigger for the
+// sender, until acceptAtMail or the end of the scenario.
+func refuseAtMail(t *testing.T, code int) {
+	t.Helper()
+	setSenderChaos(t, chaosTrigger{ErrorCode: code, Probability: 100})
+	t.Cleanup(func() { acceptAtMail(t) })
+}
+
+// acceptAtMail makes Mailpit accept MAIL commands again.
+func acceptAtMail(t *testing.T) {
+	t.Helper()
+	setSenderChaos(t, chaosTrigger{ErrorCode: 451})
+}
+
+func setSenderChaos(t *testing.T, sender chaosTrigger) {
+	t.Helper()
+	mailpitRequest(t, http.MethodPut, "/api/v1/chaos", map[string]chaosTrigger{
+		"Sender": sender, "Recipient": {ErrorCode: 451}, "Authentication": {ErrorCode: 535},
+	}, &map[string]any{})
+}
+
+// mailpitRequest sends body, if any, to path of Mailpit's API and reads the answer into answer.
+func mailpitRequest(t *testing.T, method, path string, body, answer any) {
+	t.Helper()
 	endpoint, err := env.mailpit.PortEndpoint(context.Background(), "8025/tcp", "http")
 	if err != nil {
 		t.Fatal(err)
 	}
+	var content io.Reader
+	if body != nil {
+		encoded, err := json.Marshal(body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		content = bytes.NewReader(encoded)
+	}
+	request, err := http.NewRequest(method, endpoint+path, content)
+	if err != nil {
+		t.Fatal(err)
+	}
+	request.Header.Set("Content-Type", "application/json")
 	client := &http.Client{Timeout: 10 * time.Second}
-	response, err := client.Get(endpoint + path)
+	response, err := client.Do(request)
 	if err != nil {
 		t.Fatalf("Mailpit %s: %v", path, err)
 	}

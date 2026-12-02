@@ -7,6 +7,7 @@ package identity
 import (
 	"encoding/json"
 	"net/http"
+	"strconv"
 	"sync"
 	"time"
 
@@ -25,6 +26,7 @@ type Fake struct {
 	mu         sync.Mutex
 	requests   []Request
 	principals map[string]gen.FoundPrincipal
+	tokens     int
 }
 
 // New returns a fake that knows no principal.
@@ -73,8 +75,16 @@ func (f *Fake) IssueWorkloadToken(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	caller, _, _ := r.BasicAuth()
+	f.mu.Lock()
+	f.tokens++
+	tokenNumber := f.tokens
+	f.mu.Unlock()
+	token := "workload-token:" + caller + ":" + request.Target
+	if tokenNumber > 1 {
+		token += ":" + strconv.Itoa(tokenNumber)
+	}
 	answer(w, http.StatusOK, gen.WorkloadToken{
-		Token:     "workload-token:" + caller + ":" + request.Target,
+		Token:     token,
 		ExpiresAt: time.Now().Add(5 * time.Minute).UTC(),
 	})
 }
