@@ -38,6 +38,18 @@ func runNow(t *testing.T, s settings, notificationDelivery string) {
 		WHERE kind = 'send' AND args->>'notification_delivery' = $1 AND state IN ('scheduled', 'retryable')`, notificationDelivery)
 }
 
+// runWaiting makes the send job of the notification delivery due at once if it waits for its due
+// time, and leaves it as it is if a run has completed it: either way it has run, or runs at once.
+// A job that a run holds is staged once the run has ended.
+func runWaiting(t *testing.T, s settings, notificationDelivery string) {
+	t.Helper()
+	stage(t, s, `UPDATE river_job
+		SET state = CASE WHEN state = 'completed' THEN state ELSE 'available' END,
+			scheduled_at = CASE WHEN state = 'completed' THEN scheduled_at ELSE now() END
+		WHERE kind = 'send' AND args->>'notification_delivery' = $1 AND state IN ('scheduled', 'retryable', 'completed')`,
+		notificationDelivery)
+}
+
 // runAgain makes the finished send job of the notification delivery run once more, as a repeated
 // run of the job does.
 func runAgain(t *testing.T, s settings, notificationDelivery string) {
@@ -83,4 +95,47 @@ func refuseAcceptance(t *testing.T, s settings) (accept func()) {
 	return func() {
 		admin(t, s.database(), "ALTER TABLE notification_delivery DROP CONSTRAINT scenario_refuse_acceptance")
 	}
+}
+
+// rescueNow makes the running send job of the notification delivery, which a stopped instance or a
+// restore left, due at once, as River's rescue makes it once the rescue time has passed.
+func rescueNow(t *testing.T, s settings, notificationDelivery string) {
+	t.Helper()
+	stage(t, s, `UPDATE river_job SET state = 'available', scheduled_at = now()
+		WHERE kind = 'send' AND args->>'notification_delivery' = $1 AND state = 'running'`, notificationDelivery)
+}
+
+// refuseAudit makes the database refuse the audit of every operator command, until the returned
+// function is called.
+func refuseAudit(t *testing.T, s settings) (accept func()) {
+	t.Helper()
+	admin(t, s.database(), `CREATE FUNCTION scenario_refuse_audit() RETURNS trigger LANGUAGE plpgsql
+		AS $$ BEGIN RAISE EXCEPTION 'scenario: the audit cannot be written'; END $$`)
+	admin(t, s.database(), `CREATE TRIGGER scenario_refuse_audit BEFORE INSERT ON audit
+		FOR EACH ROW EXECUTE FUNCTION scenario_refuse_audit()`)
+	return func() {
+		admin(t, s.database(), "DROP TRIGGER scenario_refuse_audit ON audit")
+	}
+}
+
+// acceptedAgo stages the notification as accepted the time ago.
+func acceptedAgo(t *testing.T, s settings, notification string, ago time.Duration) {
+	t.Helper()
+	stage(t, s, "UPDATE notification SET accepted_at = now() - make_interval(secs => $2) WHERE id = $1",
+		notification, ago.Seconds())
+}
+
+// settledAgo stages each notification delivery of the notification as having reached its final
+// state the time ago.
+func settledAgo(t *testing.T, s settings, notification string, ago time.Duration) {
+	t.Helper()
+	stage(t, s, `UPDATE notification_delivery SET final_at = now() - make_interval(secs => $2)
+		WHERE notification_id = $1 AND final_at IS NOT NULL`, notification, ago.Seconds())
+}
+
+// forgottenByTheInbox stages the inbox as having forgotten the event, as its purge does once the
+// inbox's retention of 8 days has passed (ADR 0029).
+func forgottenByTheInbox(t *testing.T, s settings, e event) {
+	t.Helper()
+	stage(t, s, "DELETE FROM inbox WHERE source = $1 AND event_id = $2", e.source, e.id)
 }

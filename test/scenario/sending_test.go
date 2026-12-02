@@ -44,6 +44,18 @@ func keepsMessageID(t *testing.T, line logLine, message mailMessage) {
 	}
 }
 
+// sent publishes an InvitationIssued for the invited person, whose invitation Organization Access
+// answers as pending, waits until its email is recorded, and returns the event and its
+// notification.
+func sent(t *testing.T, n *instance, edge *internalListener, i invited) (event, string) {
+	t.Helper()
+	edge.organizationAccess.Know(i.id, valid(i.address))
+	issued := i.issued()
+	publish(t, issued)
+	n.recorded(t, n.notificationDeliveryOf(t, issued), 1)
+	return issued, n.notificationOf(t, issued)
+}
+
 // sentAfter sends an email to another invitation of the organization and waits until the instance
 // recorded it, so that every send job that the instance had due before has run.
 func sentAfter(t *testing.T, n *instance, edge *internalListener, organization string) {
