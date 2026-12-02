@@ -1,8 +1,14 @@
-// Package retention holds how long Notifications keeps what it records (spec, "Data").
+// Package retention holds how long Notifications keeps what it records, and the periodic job that
+// deletes it once that time has passed (spec, "Data"). Addresses and variables go once the
+// retention of personal data has passed since a notification delivery reached its final state. A
+// notification goes only once its personal data has gone and the retention of identities has passed
+// since its acceptance, so that no replay of its event can send the same email again.
 package retention
 
 import (
+	"context"
 	"fmt"
+	"log/slog"
 	"time"
 )
 
@@ -19,6 +25,65 @@ const MinimumIdentities = LongestSubscribedTopic + 24*time.Hour
 func CheckIdentities(d time.Duration) error {
 	if d < MinimumIdentities {
 		return fmt.Errorf("a retention of identities of %s is below the minimum of %s", d, MinimumIdentities)
+	}
+	return nil
+}
+
+// Every is the time between two runs of the periodic job, so that what expires is deleted within a
+// minute. The library's periodic jobs run on one instance at a time and never overlap.
+const Every = time.Minute
+
+// Job is the periodic job of the retention periods.
+type Job struct{}
+
+// Kind names the job for River.
+func (Job) Kind() string { return "retention" }
+
+// Periods are retention.personalData and retention.identities, which a run reads when it starts, so
+// that a live change applies to the next run. The configuration refuses a retention of identities
+// below MinimumIdentities.
+type Periods struct {
+	PersonalData, Identities time.Duration
+}
+
+// Deleted is what one run deleted: addresses, the variables of notifications, and notifications.
+type Deleted struct {
+	Addresses, Variables, Notifications int64
+}
+
+// Store deletes from the ledger what the retention periods let go.
+type Store interface {
+	// Delete deletes, in one transaction: the address of each notification delivery that reached
+	// its final state before personalDataBefore, with the reply texts of its send attempts, the
+	// variables of each notification whose notification deliveries all did, and each notification
+	// accepted before identitiesBefore whose notification deliveries all did, with its notification
+	// deliveries and send attempts.
+	Delete(ctx context.Context, personalDataBefore, identitiesBefore time.Time) (Deleted, error)
+}
+
+// Service runs the periodic job.
+type Service struct {
+	store   Store
+	periods func() Periods
+	logger  *slog.Logger
+}
+
+// New returns the periodic job over the store, with the periods in force at each run.
+func New(store Store, periods func() Periods, logger *slog.Logger) *Service {
+	return &Service{store: store, periods: periods, logger: logger}
+}
+
+// Run deletes what the periods in force let go, and logs what it deleted, by counts alone.
+func (s *Service) Run(ctx context.Context) error {
+	periods := s.periods()
+	now := time.Now()
+	deleted, err := s.store.Delete(ctx, now.Add(-periods.PersonalData), now.Add(-periods.Identities))
+	if err != nil {
+		return fmt.Errorf("retention: %w", err)
+	}
+	if deleted != (Deleted{}) {
+		s.logger.InfoContext(ctx, "the retention periods deleted what had expired", "addresses", deleted.Addresses,
+			"variables", deleted.Variables, "notifications", deleted.Notifications)
 	}
 	return nil
 }
