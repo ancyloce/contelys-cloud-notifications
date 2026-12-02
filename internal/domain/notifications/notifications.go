@@ -7,6 +7,7 @@ import (
 	"crypto/rand"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 )
 
@@ -29,6 +30,22 @@ const (
 	// Expired is final: its expiry passed before a send attempt began, or email is switched off.
 	Expired State = "EXPIRED"
 )
+
+// Restore is what notifications recover records after a point-in-time restore: every notification
+// delivery in one of the states From takes the state To, and its open send attempt the outcome.
+type Restore struct {
+	From    []State
+	To      State
+	Outcome Outcome
+}
+
+// AfterRestore is the rule of notifications recover. A notification delivery that the restored
+// ledger shows Ready or Sending may already have been sent after the restore point, and a missing
+// row is no proof that nothing was: it is recorded Uncertain, with its open send attempt uncertain,
+// and never sent again (spec, "Deployment and operations").
+func AfterRestore() Restore {
+	return Restore{From: []State{Ready, Sending}, To: Uncertain, Outcome: OutcomeUncertain}
+}
 
 // RecipientKind says what a recipient's identifier names.
 type RecipientKind string
@@ -184,4 +201,23 @@ func NewID() string {
 	b[6] = b[6]&0x0f | 0x40
 	b[8] = b[8]&0x3f | 0x80
 	return fmt.Sprintf("%x-%x-%x-%x-%x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
+}
+
+// IsID reports whether s has the form of the identifiers that NewID returns, a UUID in its
+// canonical text form, in either case. A string of another form names no notification.
+func IsID(s string) bool {
+	if len(s) != 36 {
+		return false
+	}
+	for i, c := range s {
+		switch {
+		case i == 8 || i == 13 || i == 18 || i == 23:
+			if c != '-' {
+				return false
+			}
+		case !strings.ContainsRune("0123456789abcdefABCDEF", c):
+			return false
+		}
+	}
+	return true
 }
