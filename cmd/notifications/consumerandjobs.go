@@ -4,6 +4,7 @@ import (
 	"context"
 	"log/slog"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -54,10 +55,47 @@ type consumerAndJobs struct {
 	logger   *slog.Logger
 }
 
+// sendTiming returns the send queue's job timeout and rescue time for the send deadline. A run checks
+// the recipient, with a workload token and one more of each after a 401, makes one send attempt
+// within the send deadline and records its outcome. River rescues a run that took longer than its
+// timeout only after the rescue time, which is therefore longer. Every term is positive, so the
+// send deadline is shorter than the job timeout, and the job timeout than the rescue time, for any
+// configured timeouts.
+func sendTiming(deadline time.Duration) (timeout, rescueAfter time.Duration) {
+	check := 2 * (tokenTimeout + organizationaccess.CallTimeout)
+	timeout = check + deadline + recordWithin
+	return timeout, timeout + time.Minute
+}
+
 // newConsumerAndJobs builds the consumer and the send jobs over the ledger, with the clients of the
 // neighbours that they ask through Edge's internal listener.
 func newConsumerAndJobs(logger *slog.Logger, store *config.Store[settings], pool *pgxpool.Pool, ledger *postgres.Ledger, catalogue *templates.Catalogue) (*consumerAndJobs, error) {
 	s := store.Current().Values
+	meter := otel.Meter(meterName)
+	lookupFailures, err := meter.Int64Counter("notifications.lookups.failed", metric.WithUnit("{lookup}"),
+		metric.WithDescription("Lookups that could not be answered, by neighbour, status and problem code."))
+	if err != nil {
+		return nil, err
+	}
+	rendersRefused, err := meter.Int64Counter("notifications.renders.refused", metric.WithUnit("{render}"),
+		metric.WithDescription("Notification renders refused before a send attempt, by template and reason."))
+	if err != nil {
+		return nil, err
+	}
+	lookupFailed := func(ctx context.Context, status int, code string) {
+		lookupFailures.Add(ctx, 1, metric.WithAttributes(
+			attribute.String("neighbour", organizationaccess.Slug),
+			attribute.String("status", strconv.Itoa(status)),
+			attribute.String("code", code),
+		))
+		logger.WarnContext(ctx, "a lookup could not be answered", "neighbour", organizationaccess.Slug, "status", status, "code", code)
+	}
+	renderRefused := func(ctx context.Context, template string, reason templates.RefusalReason) {
+		rendersRefused.Add(ctx, 1, metric.WithAttributes(
+			attribute.String("template.key", template),
+			attribute.String("reason", string(reason)),
+		))
+	}
 	base, err := clients.Transport(s.TLS.Authority)
 	if err != nil {
 		return nil, err
@@ -72,7 +110,7 @@ func newConsumerAndJobs(logger *slog.Logger, store *config.Store[settings], pool
 	if err != nil {
 		return nil, err
 	}
-	invitations, err := organizationaccess.New(s.Internal.URL, holder.Transport(organizationaccess.Slug, base))
+	invitations, err := organizationaccess.New(s.Internal.URL, holder.Transport(organizationaccess.Slug, base), lookupFailed)
 	if err != nil {
 		return nil, err
 	}
@@ -90,16 +128,12 @@ func newConsumerAndJobs(logger *slog.Logger, store *config.Store[settings], pool
 		v := store.Current().Values
 		return sending.Settings{
 			EmailEnabled: v.emailEnabled(), Paused: v.Send.Paused, LinksBase: v.Links.Base,
-			Backoff: notifications.Backoff{Attempts: v.Send.Attempts, First: v.Send.Backoff.First, Longest: v.Send.Backoff.Longest},
+			Backoff:      notifications.Backoff{Attempts: v.Send.Attempts, First: v.Send.Backoff.First, Longest: v.Send.Backoff.Longest},
+			SendDeadline: deadline,
 		}
-	}, logger)
+	}, logger, renderRefused)
 
-	// A run of the send job checks the recipient, with one more lookup after a 401 and a workload
-	// token for each, makes one send attempt within the send deadline and records its outcome.
-	// River rescues a run that took longer than its timeout only after the rescue time, which is
-	// therefore longer.
-	check := 2 * (tokenTimeout + organizationaccess.CallTimeout)
-	timeout := check + deadline + recordWithin
+	timeout, rescueAfter := sendTiming(deadline)
 	workers := river.NewWorkers()
 	jobs.Register(workers, sender, timeout)
 	client, err := jobqueue.New(pool, jobqueue.Options{
@@ -109,14 +143,14 @@ func newConsumerAndJobs(logger *slog.Logger, store *config.Store[settings], pool
 			sending.Queue:      {Concurrency: s.Send.Concurrency},
 		},
 		Periodic:    []jobqueue.Periodic{inbox.Purging(workers, pool)},
-		RescueAfter: timeout + time.Minute,
+		RescueAfter: rescueAfter,
 		Logger:      logger,
 	})
 	if err != nil {
 		return nil, err
 	}
 
-	skipped, err := otel.Meter(meterName).Int64Counter("notifications.events.skipped", metric.WithUnit("{event}"),
+	skipped, err := meter.Int64Counter("notifications.events.skipped", metric.WithUnit("{event}"),
 		metric.WithDescription("The events of a subscribed family that Notifications does not use, by event type."))
 	if err != nil {
 		return nil, err
