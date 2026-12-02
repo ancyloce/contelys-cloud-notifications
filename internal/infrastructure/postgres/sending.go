@@ -46,6 +46,12 @@ func (l *Ledger) Pending(ctx context.Context, notificationDelivery string) (send
 			return sending.Pending{}, fmt.Errorf("postgres: the variables of notification delivery %s: %w", notificationDelivery, err)
 		}
 	}
+	if row.Attempt != nil {
+		p.OpenAttempt = sending.Attempt{Number: int(*row.Attempt), StartedAt: *row.StartedAt}
+		if row.MessageID != nil {
+			p.OpenAttempt.MessageID = *row.MessageID
+		}
+	}
 	return p, nil
 }
 
@@ -58,9 +64,9 @@ func (l *Ledger) Settle(ctx context.Context, notificationDelivery string, revisi
 	return settled == 1, nil
 }
 
-// Claim moves a Ready notification delivery at revision to Sending and opens its next send attempt,
-// in one short transaction.
-func (l *Ledger) Claim(ctx context.Context, notificationDelivery string, revision int64, at time.Time) (int, bool, error) {
+// Claim moves a Ready notification delivery at revision to Sending and opens its next send attempt
+// with messageID, in one short transaction.
+func (l *Ledger) Claim(ctx context.Context, notificationDelivery string, revision int64, at time.Time, messageID string) (int, bool, error) {
 	var attempt int32
 	claimed := false
 	err := pgx.BeginFunc(ctx, l.pool, func(tx pgx.Tx) error {
@@ -69,7 +75,7 @@ func (l *Ledger) Claim(ctx context.Context, notificationDelivery string, revisio
 		if err != nil || moved == 0 {
 			return err
 		}
-		attempt, err = queries.OpenAttempt(ctx, gen.OpenAttemptParams{NotificationDelivery: notificationDelivery, StartedAt: at})
+		attempt, err = queries.OpenAttempt(ctx, gen.OpenAttemptParams{NotificationDelivery: notificationDelivery, StartedAt: at, MessageID: messageID})
 		claimed = err == nil
 		return err
 	})
@@ -79,25 +85,41 @@ func (l *Ledger) Claim(ctx context.Context, notificationDelivery string, revisio
 	return int(attempt), claimed, nil
 }
 
-// Record writes the outcome of the open send attempt and the notification delivery's new state, in
-// one transaction. An attempt whose outcome is written already is left as it is.
-func (l *Ledger) Record(ctx context.Context, notificationDelivery string, attempt int, at time.Time, s notifications.Submission, state notifications.State, next time.Time) error {
+// Record writes the outcome of the send attempt and the notification delivery's new state, in one
+// transaction that holds both rows, and returns the state it stored. The domain decides whether the
+// attempt takes s and which state the notification delivery takes; when the attempt does not take s,
+// nothing changes and Record returns no state.
+func (l *Ledger) Record(ctx context.Context, notificationDelivery string, attempt int, at time.Time, s notifications.Submission, state notifications.State, next time.Time) (notifications.State, error) {
+	var stored notifications.State
 	err := pgx.BeginFunc(ctx, l.pool, func(tx pgx.Tx) error {
 		queries := gen.New(tx)
-		closed, err := queries.CloseAttempt(ctx, gen.CloseAttemptParams{
+		held, err := queries.HoldSendAttempt(ctx, gen.HoldSendAttemptParams{NotificationDelivery: notificationDelivery, Attempt: int32(attempt)})
+		if err != nil {
+			return err
+		}
+		var current notifications.Outcome
+		if held.Outcome != nil {
+			current = notifications.Outcome(*held.Outcome)
+		}
+		if !notifications.Recordable(current, s.Outcome) {
+			return nil
+		}
+		err = queries.CloseAttempt(ctx, gen.CloseAttemptParams{
 			EndedAt: &at, SmtpPhase: optional(s.Phase), ReplyCode: optionalCode(s.ReplyCode), ReplyText: optional(s.ReplyText),
 			Outcome: optional(string(s.Outcome)), MessageID: optional(s.MessageID), NotificationDelivery: notificationDelivery, Attempt: int32(attempt),
 		})
-		if err != nil || closed == 0 {
+		if err != nil {
 			return err
 		}
-		_, err = queries.SettleSendingNotificationDelivery(ctx, gen.SettleSendingNotificationDeliveryParams{State: string(state), NextAttemptAt: next, ID: notificationDelivery})
-		return err
+		stored = notifications.Recorded(notifications.State(held.State), state)
+		return queries.RecordNotificationDeliveryState(ctx, gen.RecordNotificationDeliveryStateParams{
+			State: string(stored), NextAttemptAt: next, ID: notificationDelivery,
+		})
 	})
 	if err != nil {
-		return fmt.Errorf("postgres: %w", err)
+		return "", fmt.Errorf("postgres: %w", err)
 	}
-	return nil
+	return stored, nil
 }
 
 func optional(s string) *string {

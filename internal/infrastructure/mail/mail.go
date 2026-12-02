@@ -110,16 +110,24 @@ func (s Server) Reachable(ctx context.Context) error {
 	return client.Close()
 }
 
-// Send makes one submission of e: a fresh message from From to e.To alone, over a connection of its
-// own with TLS as the mode requires, and reports what the mail server answered. go-mail gives a
+// MessageID returns a new Message-ID, as go-mail makes one: a random part at the host's name, in
+// angle brackets.
+func (s Server) MessageID() string {
+	message := gomail.NewMsg()
+	message.SetMessageID()
+	return message.GetMessageID()
+}
+
+// Send makes one submission of e: a fresh message from From to e.To alone, with e.MessageID, over a
+// connection of its own with TLS as the mode requires, and reports what the mail server answered. go-mail gives a
 // client one timeout, which it applies to the whole handshake after the TCP connection and again
 // from MAIL on, and it ignores the context once connected. So one client of Command connects, and
 // one of Content submits over the same connection: a submission takes at most Deadline. Neither this
 // function nor go-mail sends again.
 func (s Server) Send(ctx context.Context, e sending.Email) notifications.Submission {
 	message := gomail.NewMsg()
-	message.SetMessageID()
-	submission := notifications.Submission{MessageID: message.GetMessageID()}
+	message.SetGenHeader(gomail.HeaderMessageID, e.MessageID)
+	submission := notifications.Submission{MessageID: e.MessageID}
 	// A message that cannot be composed reaches no mail server, which therefore refused nothing for
 	// good: only a reply makes a refusal permanent.
 	if err := message.From(s.From); err != nil {
