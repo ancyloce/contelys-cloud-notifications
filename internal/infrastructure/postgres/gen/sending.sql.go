@@ -30,11 +30,12 @@ func (q *Queries) ClaimNotificationDelivery(ctx context.Context, arg ClaimNotifi
 	return result.RowsAffected(), nil
 }
 
-const closeAttempt = `-- name: CloseAttempt :execrows
+const closeAttempt = `-- name: CloseAttempt :exec
 UPDATE send_attempt
 SET ended_at = $1, smtp_phase = $2, reply_code = $3,
-    reply_text = $4, outcome = $5, message_id = $6
-WHERE notification_delivery_id = $7 AND attempt = $8 AND outcome IS NULL
+    reply_text = $4, outcome = $5,
+    message_id = coalesce($6, message_id)
+WHERE notification_delivery_id = $7 AND attempt = $8
 `
 
 type CloseAttemptParams struct {
@@ -48,9 +49,9 @@ type CloseAttemptParams struct {
 	Attempt              int32
 }
 
-// Writes the outcome of an open send attempt.
-func (q *Queries) CloseAttempt(ctx context.Context, arg CloseAttemptParams) (int64, error) {
-	result, err := q.db.Exec(ctx, closeAttempt,
+// Writes the outcome of a send attempt, keeping the Message-ID that its claim stored.
+func (q *Queries) CloseAttempt(ctx context.Context, arg CloseAttemptParams) error {
+	_, err := q.db.Exec(ctx, closeAttempt,
 		arg.EndedAt,
 		arg.SmtpPhase,
 		arg.ReplyCode,
@@ -60,15 +61,40 @@ func (q *Queries) CloseAttempt(ctx context.Context, arg CloseAttemptParams) (int
 		arg.NotificationDelivery,
 		arg.Attempt,
 	)
-	if err != nil {
-		return 0, err
-	}
-	return result.RowsAffected(), nil
+	return err
+}
+
+const holdSendAttempt = `-- name: HoldSendAttempt :one
+SELECT a.outcome, d.state
+FROM send_attempt a
+JOIN notification_delivery d ON d.id = a.notification_delivery_id
+WHERE a.notification_delivery_id = $1 AND a.attempt = $2
+FOR UPDATE
+`
+
+type HoldSendAttemptParams struct {
+	NotificationDelivery string
+	Attempt              int32
+}
+
+type HoldSendAttemptRow struct {
+	Outcome *string
+	State   string
+}
+
+// Reads the outcome of a send attempt and the state of its notification delivery, and holds both rows
+// until the transaction ends.
+func (q *Queries) HoldSendAttempt(ctx context.Context, arg HoldSendAttemptParams) (HoldSendAttemptRow, error) {
+	row := q.db.QueryRow(ctx, holdSendAttempt, arg.NotificationDelivery, arg.Attempt)
+	var i HoldSendAttemptRow
+	err := row.Scan(&i.Outcome, &i.State)
+	return i, err
 }
 
 const openAttempt = `-- name: OpenAttempt :one
-INSERT INTO send_attempt (notification_delivery_id, attempt, started_at)
-SELECT $1::uuid, coalesce(max(attempt), 0) + 1, $2::timestamptz
+INSERT INTO send_attempt (notification_delivery_id, attempt, started_at, message_id)
+SELECT $1::uuid, coalesce(max(attempt), 0) + 1, $2::timestamptz,
+       $3::text
 FROM send_attempt
 WHERE notification_delivery_id = $1::uuid
 RETURNING attempt
@@ -77,11 +103,13 @@ RETURNING attempt
 type OpenAttemptParams struct {
 	NotificationDelivery string
 	StartedAt            time.Time
+	MessageID            string
 }
 
-// Opens the next send attempt of a notification delivery, without an outcome.
+// Opens the next send attempt of a notification delivery, without an outcome, with the Message-ID of
+// the message it submits, so that an attempt that a rescued job records uncertain keeps it.
 func (q *Queries) OpenAttempt(ctx context.Context, arg OpenAttemptParams) (int32, error) {
-	row := q.db.QueryRow(ctx, openAttempt, arg.NotificationDelivery, arg.StartedAt)
+	row := q.db.QueryRow(ctx, openAttempt, arg.NotificationDelivery, arg.StartedAt, arg.MessageID)
 	var attempt int32
 	err := row.Scan(&attempt)
 	return attempt, err
@@ -89,9 +117,11 @@ func (q *Queries) OpenAttempt(ctx context.Context, arg OpenAttemptParams) (int32
 
 const pendingNotificationDelivery = `-- name: PendingNotificationDelivery :one
 SELECT d.id, d.recipient_kind, d.recipient_id, d.address, d.state, d.revision, d.next_attempt_at, d.expires_at,
-       n.template_key, n.template_version, n.template_locale, n.template_digest, n.variables
+       n.template_key, n.template_version, n.template_locale, n.template_digest, n.variables,
+       a.attempt, a.started_at, a.message_id
 FROM notification_delivery d
 JOIN notification n ON n.id = d.notification_id
+LEFT JOIN send_attempt a ON a.notification_delivery_id = d.id AND a.outcome IS NULL
 WHERE d.id = $1
 `
 
@@ -109,6 +139,9 @@ type PendingNotificationDeliveryRow struct {
 	TemplateLocale  string
 	TemplateDigest  string
 	Variables       []byte
+	Attempt         *int32
+	StartedAt       *time.Time
+	MessageID       *string
 }
 
 // A notification delivery with what its notification froze for it.
@@ -129,8 +162,29 @@ func (q *Queries) PendingNotificationDelivery(ctx context.Context, id string) (P
 		&i.TemplateLocale,
 		&i.TemplateDigest,
 		&i.Variables,
+		&i.Attempt,
+		&i.StartedAt,
+		&i.MessageID,
 	)
 	return i, err
+}
+
+const recordNotificationDeliveryState = `-- name: RecordNotificationDeliveryState :exec
+UPDATE notification_delivery
+SET state = $1, revision = revision + 1, next_attempt_at = $2
+WHERE id = $3
+`
+
+type RecordNotificationDeliveryStateParams struct {
+	State         string
+	NextAttemptAt time.Time
+	ID            string
+}
+
+// Writes the state that a recorded outcome gives a notification delivery, and its next due time.
+func (q *Queries) RecordNotificationDeliveryState(ctx context.Context, arg RecordNotificationDeliveryStateParams) error {
+	_, err := q.db.Exec(ctx, recordNotificationDeliveryState, arg.State, arg.NextAttemptAt, arg.ID)
+	return err
 }
 
 const settleReadyNotificationDelivery = `-- name: SettleReadyNotificationDelivery :execrows
@@ -148,27 +202,6 @@ type SettleReadyNotificationDeliveryParams struct {
 // Moves a READY notification delivery at its revision to a final state.
 func (q *Queries) SettleReadyNotificationDelivery(ctx context.Context, arg SettleReadyNotificationDeliveryParams) (int64, error) {
 	result, err := q.db.Exec(ctx, settleReadyNotificationDelivery, arg.State, arg.ID, arg.Revision)
-	if err != nil {
-		return 0, err
-	}
-	return result.RowsAffected(), nil
-}
-
-const settleSendingNotificationDelivery = `-- name: SettleSendingNotificationDelivery :execrows
-UPDATE notification_delivery
-SET state = $1, revision = revision + 1, next_attempt_at = $2
-WHERE id = $3 AND state = 'SENDING'
-`
-
-type SettleSendingNotificationDeliveryParams struct {
-	State         string
-	NextAttemptAt time.Time
-	ID            string
-}
-
-// Moves a SENDING notification delivery to the state that its send attempt's outcome gives.
-func (q *Queries) SettleSendingNotificationDelivery(ctx context.Context, arg SettleSendingNotificationDeliveryParams) (int64, error) {
-	result, err := q.db.Exec(ctx, settleSendingNotificationDelivery, arg.State, arg.NextAttemptAt, arg.ID)
 	if err != nil {
 		return 0, err
 	}

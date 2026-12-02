@@ -96,7 +96,8 @@ type InvitationLookup struct {
 // invitation lookup answers with 404. It may not receive the email.
 var ErrUnknownRecipient = errors.New("the recipient is unknown to its owner")
 
-// Outcome is what one send attempt came to, as the mail module alone classifies it.
+// Outcome is what one send attempt came to. The mail module alone classifies what the mail server
+// answered, and a send attempt that a stopped run abandoned is uncertain.
 type Outcome string
 
 const (
@@ -150,6 +151,30 @@ func After(outcome Outcome, attempt int, backoff Backoff) (State, time.Duration)
 		// Only a reply decides; anything else is never resent.
 		return Uncertain, 0
 	}
+}
+
+// Abandoned reports whether a send attempt that started at started, and that a run finds without an
+// outcome at now, was left by a run that stopped: it is older than the send deadline. The run that
+// made it may have submitted the message, so it is recorded uncertain and never sent again.
+func Abandoned(started, now time.Time, deadline time.Duration) bool {
+	return !now.Before(started.Add(deadline))
+}
+
+// Recordable reports whether a send attempt whose outcome is current takes outcome. An attempt
+// without an outcome takes any. An uncertain one, which a rescued job recorded, takes only a reply
+// that the run that was only paused receives after all, which decides it (spec, "Sending").
+func Recordable(current, outcome Outcome) bool {
+	return current == "" || current == OutcomeUncertain && outcome != OutcomeUncertain
+}
+
+// Recorded is the state of a notification delivery in state current whose send attempt records an
+// outcome for which After gives state. A Sending one takes state. An Uncertain one takes the decision
+// of the reply, Accepted or Refused, but is never Ready again, so it is never sent again.
+func Recorded(current, state State) State {
+	if current == Uncertain && state == Ready {
+		return Refused
+	}
+	return state
 }
 
 // NewID returns a new random identifier, a UUID of version 4.

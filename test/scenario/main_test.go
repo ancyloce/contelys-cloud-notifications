@@ -49,11 +49,12 @@ const (
 var env *environment
 
 type environment struct {
-	ca       *fixture.Authority
-	network  *testcontainers.DockerNetwork
-	postgres *postgres.PostgresContainer
-	kafka    *testcontainers.DockerContainer
-	mailpit  *testcontainers.DockerContainer
+	ca        *fixture.Authority
+	network   *testcontainers.DockerNetwork
+	postgres  *postgres.PostgresContainer
+	kafka     *testcontainers.DockerContainer
+	mailpit   *testcontainers.DockerContainer
+	smtpProxy *smtpProxy
 	// admin is the address, from this process, of the database from which each scenario creates
 	// its own, and kafkaBrokers that of Kafka.
 	admin        string
@@ -97,6 +98,18 @@ func startEnvironment(ctx context.Context) (*environment, error) {
 	}
 	if err = e.startMailpit(ctx); err != nil {
 		return e, fmt.Errorf("Mailpit: %w", err)
+	}
+	mailpitEndpoint, err := e.mailpit.PortEndpoint(ctx, "1025/tcp", "")
+	if err != nil {
+		return e, fmt.Errorf("Mailpit SMTP address: %w", err)
+	}
+	proxyCertificate, err := e.ca.Issue(hostGateway)
+	if err != nil {
+		return e, fmt.Errorf("SMTP proxy certificate: %w", err)
+	}
+	e.smtpProxy, err = startSMTPProxy(mailpitEndpoint, proxyCertificate.Pair)
+	if err != nil {
+		return e, fmt.Errorf("SMTP proxy: %w", err)
 	}
 	return e, nil
 }
@@ -171,6 +184,8 @@ func (e *environment) startMailpit(ctx context.Context) error {
 			"MP_SMTP_TLS_CERT":         "/certificates/mailpit.crt",
 			"MP_SMTP_TLS_KEY":          "/certificates/mailpit.key",
 			"MP_SMTP_REQUIRE_STARTTLS": "true",
+			// The chaos triggers give the temporary and permanent refusals (spec, "Seams").
+			"MP_ENABLE_CHAOS": "true",
 		}),
 		testcontainers.WithWaitStrategy(wait.ForHTTP("/livez").WithPort("8025/tcp")),
 	)
@@ -179,6 +194,9 @@ func (e *environment) startMailpit(ctx context.Context) error {
 
 func (e *environment) stop(ctx context.Context) {
 	var errs []error
+	if e.smtpProxy != nil {
+		e.smtpProxy.close()
+	}
 	for _, c := range []testcontainers.Container{e.mailpit, e.kafka} {
 		if c != nil && !isNil(c) {
 			errs = append(errs, testcontainers.TerminateContainer(c))

@@ -60,11 +60,7 @@ func familyEvent(organizationID string, message proto.Message) event {
 // Access answers the scenario's invitations.
 func invitationScenario(t *testing.T) (*instance, *internalListener) {
 	t.Helper()
-	createTopic(t, organizationTopic, 3)
-	edge := startInternalListener(t)
-	n := start(t, defaults(t).set("internal.url", edge.url()))
-	n.ready(t)
-	return n, edge
+	return startInvitationInstance(t, defaults(t))
 }
 
 // valid is the lookup of a pending invitation to Northwind Traders as an editor.

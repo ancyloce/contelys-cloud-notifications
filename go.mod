@@ -4,7 +4,7 @@ go 1.27.0
 
 require (
 	github.com/ancyloce/contelys-cloud-contracts v0.1.0
-	github.com/ancyloce/contelys-cloud-libs-service v0.1.1-0.20261129013837-96022ceaeac5
+	github.com/ancyloce/contelys-cloud-libs-service v0.1.1
 	github.com/google/uuid v1.6.0
 	github.com/jackc/pgx/v5 v5.13.0
 	github.com/moby/moby/api v1.56.1

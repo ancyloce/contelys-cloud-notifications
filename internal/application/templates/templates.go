@@ -48,8 +48,37 @@ const (
 	recipientPlaceholder = "{recipient}"
 )
 
-// ErrRefused is a render that sends nothing. Its error names the reason, never a variable.
-var ErrRefused = errors.New("templates: the render is refused")
+// RefusalReason is a bounded reason for a render refusal, safe to use as a metric label.
+type RefusalReason string
+
+const (
+	RefusalMissingVersion  RefusalReason = "missing-version"
+	RefusalDigestMismatch  RefusalReason = "digest-mismatch"
+	RefusalUnknownVariable RefusalReason = "unknown-variable"
+	RefusalMissingVariable RefusalReason = "missing-variable"
+	RefusalSubjectLine     RefusalReason = "subject-line-break"
+)
+
+type refusal struct {
+	reason RefusalReason
+	detail string
+}
+
+// Error names the reason of the refused render, never a variable.
+func (e refusal) Error() string { return "templates: the render is refused: " + e.detail }
+
+// Reason returns the stable reason of a refused render, or an empty string for another error.
+func Reason(err error) RefusalReason {
+	var refused refusal
+	if errors.As(err, &refused) {
+		return refused.reason
+	}
+	return ""
+}
+
+func refuse(reason RefusalReason, format string, args ...any) error {
+	return refusal{reason: reason, detail: fmt.Sprintf(format, args...)}
+}
 
 // Template is one loaded version and locale of a template.
 type Template struct {
@@ -213,21 +242,21 @@ type Message struct {
 }
 
 // Render renders the template version that frozen names, with the frozen variables and a link
-// under linksBase for the recipient. It is refused, with an error that wraps ErrRefused, when the
+// under linksBase for the recipient. It is refused, with an error for which Reason answers why, when the
 // image lacks that version, when its digest differs from the frozen one, when a variable is not
 // one that the metadata lists or one is missing, or when the subject would hold a line break.
 func (c *Catalogue) Render(frozen notifications.Template, variables map[string]string, recipient, linksBase string) (Message, error) {
 	t, ok := c.templates[version{key: frozen.Key, version: frozen.Version, locale: frozen.Locale}]
 	if !ok {
-		return Message{}, fmt.Errorf("%w: the image has no version %d of %s in %s", ErrRefused, frozen.Version, frozen.Key, frozen.Locale)
+		return Message{}, refuse(RefusalMissingVersion, "the image has no version %d of %s in %s", frozen.Version, frozen.Key, frozen.Locale)
 	}
 	if t.ref.Digest != frozen.Digest {
-		return Message{}, fmt.Errorf("%w: the files of version %d of %s differ from those frozen", ErrRefused, frozen.Version, frozen.Key)
+		return Message{}, refuse(RefusalDigestMismatch, "the files of version %d of %s differ from those frozen", frozen.Version, frozen.Key)
 	}
 	data := make(map[string]string, len(variables)+1)
 	for name, value := range variables {
 		if !slices.Contains(t.variables, name) {
-			return Message{}, fmt.Errorf("%w: %s takes no variable %s", ErrRefused, frozen.Key, name)
+			return Message{}, refuse(RefusalUnknownVariable, "%s takes no variable %s", frozen.Key, name)
 		}
 		data[name] = value
 	}
@@ -236,16 +265,16 @@ func (c *Catalogue) Render(frozen notifications.Template, variables map[string]s
 
 	var subject, text, html strings.Builder
 	if err := t.subject.Execute(&subject, data); err != nil {
-		return Message{}, fmt.Errorf("%w: the subject of %s: a variable is missing", ErrRefused, frozen.Key)
+		return Message{}, refuse(RefusalMissingVariable, "the subject of %s: a variable is missing", frozen.Key)
 	}
 	if strings.ContainsAny(subject.String(), "\r\n") {
-		return Message{}, fmt.Errorf("%w: the subject of %s would hold a line break", ErrRefused, frozen.Key)
+		return Message{}, refuse(RefusalSubjectLine, "the subject of %s would hold a line break", frozen.Key)
 	}
 	if err := t.text.Execute(&text, data); err != nil {
-		return Message{}, fmt.Errorf("%w: the plain text of %s: a variable is missing", ErrRefused, frozen.Key)
+		return Message{}, refuse(RefusalMissingVariable, "the plain text of %s: a variable is missing", frozen.Key)
 	}
 	if err := t.html.Execute(&html, data); err != nil {
-		return Message{}, fmt.Errorf("%w: the HTML of %s: a variable is missing", ErrRefused, frozen.Key)
+		return Message{}, refuse(RefusalMissingVariable, "the HTML of %s: a variable is missing", frozen.Key)
 	}
 	return Message{Subject: subject.String(), Text: text.String(), HTML: html.String()}, nil
 }
