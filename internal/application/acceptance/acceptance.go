@@ -20,9 +20,9 @@ type Ledger interface {
 	Exists(ctx context.Context, producer, eventID string) (bool, error)
 }
 
-// Invitations is Organization Access's invitation lookup. It answers notifications.ErrUnknownRecipient
-// for an invitation that Organization Access does not know, and any other error when it cannot be
-// answered.
+// Invitations is Organization Access's invitation lookup. It answers
+// notifications.ErrUnknownRecipient for an invitation that Organization Access does not know, and
+// any other error when it cannot be answered.
 type Invitations interface {
 	LookUp(ctx context.Context, invitation string) (notifications.InvitationLookup, error)
 }

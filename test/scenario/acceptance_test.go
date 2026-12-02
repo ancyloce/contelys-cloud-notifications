@@ -56,10 +56,10 @@ func lookups(edge *internalListener, invitation string) []organizationaccess.Req
 }
 
 // N02: a stop after the acceptance commit and before the offset commit leaves the event to be read
-// again, and the next instance finds it a repeat. The stop is staged by rewinding the group's offset
-// to the event once the instance has left the group. The next instance reads the partition from the
-// event on, so the event after it shows that it passed the event, which it did not accept again: the
-// inbox drops a repeat without a log line.
+// again, and the next instance finds it a repeat. The stop is staged by rewinding the group's
+// offset to the event once the instance has left the group. The next instance reads the partition
+// from the event on, so the event after it shows that it passed the event, which it did not accept
+// again: the inbox drops a repeat without a log line.
 func TestAStopBeforeTheOffsetCommitLeavesARepeat(t *testing.T) {
 	s := defaults(t)
 	n, edge := startInvitationInstance(t, s)
@@ -114,10 +114,10 @@ func TestAFailedAcceptanceLeavesNothingBehind(t *testing.T) {
 }
 
 // N04: two consumers accept the same event at once, from two partitions. Organization Access
-// receives both lookups and answers them together, so both consumers reach the commit together, each
-// with a notification delivery of its own. One commits, and the other finds the inbox marker that the
-// first committed, rolls back and treats the event as a repeat, so its notification delivery never
-// exists and is never sent. The copy on the third partition is a repeat too.
+// receives both lookups and answers them together, so both consumers reach the commit together,
+// each with a notification delivery of its own. One commits, and the other finds the inbox marker
+// that the first committed, rolls back and treats the event as a repeat, so its notification
+// delivery never exists and is never sent. The copy on the third partition is a repeat too.
 func TestTwoConsumersAcceptingOneEventGiveOneEmail(t *testing.T) {
 	s := defaults(t)
 	first, edge := startInvitationInstance(t, s)

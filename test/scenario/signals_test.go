@@ -62,7 +62,8 @@ func TestAnInstanceStaysReadyWhileANeighbourCannotBeReached(t *testing.T) {
 	}
 }
 
-// A neighbour that goes away while the instance runs fails its signal, and the instance stays ready.
+// A neighbour that goes away while the instance runs fails its signal, and the instance stays
+// ready.
 func TestASignalFollowsANeighbourThatGoesAway(t *testing.T) {
 	edge := startInternalListener(t)
 	n := start(t, defaults(t).set("internal.url", edge.url()))

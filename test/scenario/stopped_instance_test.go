@@ -26,9 +26,9 @@ func (n *instance) rescued(t *testing.T, notificationDelivery string) logLine {
 }
 
 // N10: an instance stopped while the mail server holds the final reply of a send attempt leaves a
-// rescued job. The job records the send attempt uncertain, with its Message-ID, and the notification
-// delivery UNCERTAIN, and sends nothing. The rescue comes in real time, after the rescue time that
-// the scenario's SMTP timeouts give.
+// rescued job. The job records the send attempt uncertain, with its Message-ID, and the
+// notification delivery UNCERTAIN, and sends nothing. The rescue comes in real time, after the
+// rescue time that the scenario's SMTP timeouts give.
 func TestAStopDuringASendAttemptLeavesItUncertain(t *testing.T) {
 	s := defaults(t).set("smtp.timeouts", map[string]any{"connect": "1s", "command": "1s", "content": "10s"})
 	n, edge, invitation := sendingScenario(t, s)

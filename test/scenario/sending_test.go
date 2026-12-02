@@ -9,8 +9,8 @@ import (
 	"testing"
 )
 
-// sendingScenario is a running instance with the settings whose fake Organization Access knows a new
-// invitation.
+// sendingScenario is a running instance with the settings whose fake Organization Access knows a
+// new invitation.
 func sendingScenario(t *testing.T, s settings) (*instance, *internalListener, invited) {
 	t.Helper()
 	n, edge := startInvitationInstance(t, s)
@@ -35,8 +35,8 @@ func holdsAttempt(t *testing.T, line logLine, outcome, phase string, code int, s
 	}
 }
 
-// keepsMessageID fails the scenario unless the send attempt that line records kept the Message-ID of
-// the message that the mail server received.
+// keepsMessageID fails the scenario unless the send attempt that line records kept the Message-ID
+// of the message that the mail server received.
 func keepsMessageID(t *testing.T, line logLine, message mailMessage) {
 	t.Helper()
 	if got, want := strings.Trim(fmt.Sprint(line["message_id"]), "<>"), strings.Trim(message.MessageID, "<>"); got != want {
@@ -216,8 +216,8 @@ func TestAnOutcomeThatCannotBeWrittenIsWrittenAgain(t *testing.T) {
 }
 
 // While smtp.tls requires TLS, a mail server that offers none receives no content and no
-// credential, and the send attempt is refused temporarily. Notifications has no SMTP credential yet,
-// so the scenario shows that no AUTH is sent at all.
+// credential, and the send attempt is refused temporarily. Notifications has no SMTP credential
+// yet, so the scenario shows that no AUTH is sent at all.
 func TestAMailServerWithoutTLSReceivesNothing(t *testing.T) {
 	n, _, invitation := sendingScenario(t, defaults(t))
 	plain := env.smtpProxy.offerNoTLS(t)

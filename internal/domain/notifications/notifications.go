@@ -1,6 +1,6 @@
 // Package notifications is Notifications' domain: notifications, their notification deliveries and
-// send attempts, the states of a notification delivery and the rules between them (spec, "States of a
-// notification delivery" and "Sending").
+// send attempts, the states of a notification delivery and the rules between them (spec, "States of
+// a notification delivery" and "Sending").
 package notifications
 
 import (
@@ -82,9 +82,9 @@ type NotificationDelivery struct {
 	NextAttemptAt, ExpiresAt time.Time
 }
 
-// InvitationLookup is what Organization Access answers for an invitation: the invited person's address,
-// whether the invitation is still pending and unexpired, the organization's name and the role
-// offered.
+// InvitationLookup is what Organization Access answers for an invitation: the invited person's
+// address, whether the invitation is still pending and unexpired, the organization's name and the
+// role offered.
 type InvitationLookup struct {
 	Address          string
 	Valid            bool
@@ -168,8 +168,8 @@ func Recordable(current, outcome Outcome) bool {
 }
 
 // Recorded is the state of a notification delivery in state current whose send attempt records an
-// outcome for which After gives state. A Sending one takes state. An Uncertain one takes the decision
-// of the reply, Accepted or Refused, but is never Ready again, so it is never sent again.
+// outcome for which After gives state. A Sending one takes state. An Uncertain one takes the
+// decision of the reply, Accepted or Refused, but is never Ready again, so it is never sent again.
 func Recorded(current, state State) State {
 	if current == Uncertain && state == Ready {
 		return Refused

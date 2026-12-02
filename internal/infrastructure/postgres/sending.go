@@ -87,8 +87,8 @@ func (l *Ledger) Claim(ctx context.Context, notificationDelivery string, revisio
 
 // Record writes the outcome of the send attempt and the notification delivery's new state, in one
 // transaction that holds both rows, and returns the state it stored. The domain decides whether the
-// attempt takes s and which state the notification delivery takes; when the attempt does not take s,
-// nothing changes and Record returns no state.
+// attempt takes s and which state the notification delivery takes; when the attempt does not take
+// s, nothing changes and Record returns no state.
 func (l *Ledger) Record(ctx context.Context, notificationDelivery string, attempt int, at time.Time, s notifications.Submission, state notifications.State, next time.Time) (notifications.State, error) {
 	var stored notifications.State
 	err := pgx.BeginFunc(ctx, l.pool, func(tx pgx.Tx) error {

@@ -55,12 +55,12 @@ type consumerAndJobs struct {
 	logger   *slog.Logger
 }
 
-// sendTiming returns the send queue's job timeout and rescue time for the send deadline. A run checks
-// the recipient, with a workload token and one more of each after a 401, makes one send attempt
-// within the send deadline and records its outcome. River rescues a run that took longer than its
-// timeout only after the rescue time, which is therefore longer. Every term is positive, so the
-// send deadline is shorter than the job timeout, and the job timeout than the rescue time, for any
-// configured timeouts.
+// sendTiming returns the send queue's job timeout and rescue time for the send deadline. A run
+// checks the recipient, with a workload token and one more of each after a 401, makes one send
+// attempt within the send deadline and records its outcome. River rescues a run that took longer
+// than its timeout only after the rescue time, which is therefore longer. Every term is positive,
+// so the send deadline is shorter than the job timeout, and the job timeout than the rescue time,
+// for any configured timeouts.
 func sendTiming(deadline time.Duration) (timeout, rescueAfter time.Duration) {
 	check := 2 * (tokenTimeout + organizationaccess.CallTimeout)
 	timeout = check + deadline + recordWithin

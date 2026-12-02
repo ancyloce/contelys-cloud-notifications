@@ -37,8 +37,8 @@ func TestAnInstanceWithoutItsDatabaseIsNotReady(t *testing.T) {
 	}
 }
 
-// An instance whose database is behind the migrations it embeds is not ready, and becomes ready once
-// it could apply them. Here its role may not create tables until the test grants it.
+// An instance whose database is behind the migrations it embeds is not ready, and becomes ready
+// once it could apply them. Here its role may not create tables until the test grants it.
 func TestAnInstanceIsNotReadyWhileItsMigrationsAreBehind(t *testing.T) {
 	s := defaults(t)
 	database := s.database()
