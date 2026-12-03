@@ -17,12 +17,17 @@ import (
 	"github.com/ancyloce/contelys-cloud-notifications/test/scenario/organizationaccess"
 )
 
-// startInvitationInstance starts an instance with the settings behind a new internal listener.
+// startInvitationInstance starts an instance with the settings behind a new internal listener, and
+// waits until it holds the partitions of the organization topic. Readiness does not wait for the
+// consumer group, and an instance of an earlier scenario that stopped while it joined the group can
+// hold the group up for a while, which the scenario's own deadlines must not pay for.
 func startInvitationInstance(t *testing.T, s settings) (*instance, *internalListener) {
 	t.Helper()
 	createTopic(t, organizationTopic, 3)
 	edge := startInternalListener(t)
-	return startBehind(t, s, edge), edge
+	n := startBehind(t, s, edge)
+	waitGroup(t, "Stable", 1)
+	return n, edge
 }
 
 // startBehind starts a ready instance with the settings behind the internal listener edge, as an

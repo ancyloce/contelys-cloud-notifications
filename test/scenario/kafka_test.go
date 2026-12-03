@@ -121,11 +121,17 @@ func produce(t *testing.T, client *kgo.Client, records []*kgo.Record) {
 // invitationsGroup is the consumer group of Notifications' subscription "invitations".
 const invitationsGroup = "notifications.invitations"
 
+// groupSettlesWithin bounds how long the consumer group takes to settle after a member left it
+// without a word, as an instance that is killed while it joins the group does. Its session holds the
+// group for up to franz-go's default session timeout, 45 s, and the rebalance that follows waits for
+// up to its default rebalance timeout, 60 s.
+const groupSettlesWithin = 2 * time.Minute
+
 // waitGroup waits until the consumer group is in state with members members, each of which holds
 // at least one partition of the organization topic.
 func waitGroup(t *testing.T, state string, members int) {
 	t.Helper()
-	poll(t, observeFor, 200*time.Millisecond, func() ([]int, bool) {
+	poll(t, groupSettlesWithin, 200*time.Millisecond, func() ([]int, bool) {
 		request := kmsg.NewPtrDescribeGroupsRequest()
 		request.Groups = []string{invitationsGroup}
 		response, err := request.RequestWith(context.Background(), kafkaClient(t))
