@@ -43,31 +43,32 @@ func Parse(name string, args []string, out io.Writer) (configPath string, c Comm
 	flags := flag.NewFlagSet("notifications "+name, flag.ContinueOnError)
 	flags.SetOutput(out)
 	path := flags.String("config", "", "the configuration file that Ansible renders")
-	var read func() (Command, error)
+	var read func(positional []string) (Command, error)
 	switch name {
 	case showName:
 		flags.Usage = usage(flags, "notifications show -config <file> <notification id> | -event <producer>/<event id>")
 		event := flags.String("event", "", "the notification's event, as <producer>/<event id>")
-		read = func() (Command, error) { return readShow(flags.Args(), *event) }
+		read = func(positional []string) (Command, error) { return readShow(positional, *event) }
 	case listName:
 		flags.Usage = usage(flags, "notifications list -config <file> -recipient <principal or invitation id>")
 		recipient := flags.String("recipient", "", "the identifier of the recipient: a principal or an invitation")
-		read = func() (Command, error) { return readList(flags.Args(), *recipient) }
+		read = func(positional []string) (Command, error) { return readList(positional, *recipient) }
 	case recoverName:
 		flags.Usage = usage(flags, "notifications recover -config <file> -operator <name> -reason <text>")
 		operator := flags.String("operator", "", "the operator's name, which the audit records")
 		reason := flags.String("reason", "", "why the operator recovers, which the audit records")
-		read = func() (Command, error) { return readRecover(flags.Args(), *operator, *reason) }
+		read = func(positional []string) (Command, error) { return readRecover(positional, *operator, *reason) }
 	default:
 		return "", nil, fmt.Errorf("no operator command %q", name)
 	}
-	if err := flags.Parse(args); err != nil {
+	positional, err := interspersed(flags, args)
+	if err != nil {
 		return "", nil, err
 	}
 	if *path == "" {
 		err = errors.New("-config is required")
 	} else {
-		c, err = read()
+		c, err = read(positional)
 	}
 	if err != nil {
 		fmt.Fprintf(out, "notifications %s: %v\n", name, err)
@@ -75,6 +76,25 @@ func Parse(name string, args []string, out io.Writer) (configPath string, c Comm
 		return "", nil, err
 	}
 	return *path, c, nil
+}
+
+// interspersed reads the flags of args wherever they stand before a --, so that -config may follow
+// the arguments, as in notifications show <notification id> -config <file>: Go's flag package
+// stops at the first argument that is not a flag. It returns the other arguments in order, and
+// every argument after the -- as one of them.
+func interspersed(flags *flag.FlagSet, args []string) ([]string, error) {
+	var positional []string
+	for {
+		if err := flags.Parse(args); err != nil {
+			return nil, err
+		}
+		rest := flags.Args()
+		if read := len(args) - len(rest); len(rest) == 0 || read > 0 && args[read-1] == "--" {
+			return append(positional, rest...), nil
+		}
+		positional = append(positional, rest[0])
+		args = rest[1:]
+	}
 }
 
 // usage prints the command line of a command and its flags.
@@ -112,9 +132,9 @@ func (c show) Run(ctx context.Context, ledger support.Ledger, out io.Writer) int
 	var n support.Notification
 	var err error
 	if c.id != "" {
-		n, err = ledger.Notification(ctx, c.id)
+		n, err = support.Show(ctx, ledger, c.id)
 	} else {
-		n, err = ledger.NotificationOfEvent(ctx, c.producer, c.eventID)
+		n, err = support.ShowEvent(ctx, ledger, c.producer, c.eventID)
 	}
 	if err != nil {
 		fmt.Fprintln(out, "notifications show:", err)
@@ -170,7 +190,7 @@ func readList(args []string, recipient string) (Command, error) {
 
 // Run prints one line for each notification delivery of the recipient, newest notification first.
 func (c list) Run(ctx context.Context, ledger support.Ledger, out io.Writer) int {
-	listed, err := ledger.NotificationsOf(ctx, c.recipient)
+	listed, err := support.List(ctx, ledger, c.recipient)
 	if err != nil {
 		fmt.Fprintln(out, "notifications list:", err)
 		return 1

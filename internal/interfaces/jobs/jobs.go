@@ -45,9 +45,9 @@ func (w *send) Work(ctx context.Context, job *river.Job[sending.Job]) error {
 
 // Retaining adds the worker of the periodic job of the retention periods to workers, and returns
 // the job for jobqueue.New, which runs it every retention.Every on one instance at a time.
-func Retaining(workers *river.Workers, service *retention.Service) jobqueue.Periodic {
+func Retaining(workers *river.Workers, retainer *retention.Retainer) jobqueue.Periodic {
 	river.AddWorker(workers, river.WorkFunc(func(ctx context.Context, _ *river.Job[retention.Job]) error {
-		return service.Run(ctx)
+		return retainer.Run(ctx)
 	}))
 	return jobqueue.Periodic{Every: retention.Every, Args: retention.Job{}}
 }
