@@ -1,6 +1,6 @@
 // Package identity is Notifications' client of Identity, generated from Identity's contract into
-// gen/. Edge's internal listener addresses Identity by its slug, so the client's base address is the
-// listener's followed by /identity.
+// gen/. Edge's internal listener addresses Identity by its slug, so the client's base address is
+// the listener's followed by /identity.
 package identity
 
 import (

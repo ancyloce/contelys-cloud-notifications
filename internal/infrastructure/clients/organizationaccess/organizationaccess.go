@@ -89,8 +89,8 @@ func (c *Client) LookUp(ctx context.Context, invitation string) (notifications.I
 
 // unanswered is the error of a call that got no answer, which it counts as a timeout or as
 // unreachable. A call without a workload token is counted by the token holder, and a call whose run
-// ended is no failure of Organization Access. The generated client's error names the URL, which holds
-// the invitation's identifier, so only its cause is kept.
+// ended is no failure of Organization Access. The generated client's error names the URL, which
+// holds the invitation's identifier, so only its cause is kept.
 func (c *Client) unanswered(ctx context.Context, err error) error {
 	var call *url.Error
 	if errors.As(err, &call) {

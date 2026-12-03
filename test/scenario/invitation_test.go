@@ -105,7 +105,8 @@ func TestAnInvitedPersonGetsOneEmail(t *testing.T) {
 	}
 	n.waitLogged(t, "a send attempt was recorded", "outcome", "ACCEPTED", "state", "ACCEPTED")
 
-	// The lookup carried the workload token that Identity issued Notifications for Organization Access.
+	// The lookup carried the workload token that Identity issued Notifications for Organization
+	// Access.
 	var lookups int
 	for _, r := range edge.organizationAccess.Requests() {
 		if r.Path == "/internal/v1/invitations/"+invitation.id {

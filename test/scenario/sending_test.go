@@ -9,8 +9,8 @@ import (
 	"testing"
 )
 
-// sendingScenario is a running instance with the settings whose fake Organization Access knows a new
-// invitation.
+// sendingScenario is a running instance with the settings whose fake Organization Access knows a
+// new invitation.
 func sendingScenario(t *testing.T, s settings) (*instance, *internalListener, invited) {
 	t.Helper()
 	n, edge := startInvitationInstance(t, s)
@@ -35,13 +35,44 @@ func holdsAttempt(t *testing.T, line logLine, outcome, phase string, code int, s
 	}
 }
 
-// keepsMessageID fails the scenario unless the send attempt that line records kept the Message-ID of
-// the message that the mail server received.
+// keepsMessageID fails the scenario unless the send attempt that line records kept the Message-ID
+// of the message that the mail server received.
 func keepsMessageID(t *testing.T, line logLine, message mailMessage) {
 	t.Helper()
 	if got, want := strings.Trim(fmt.Sprint(line["message_id"]), "<>"), strings.Trim(message.MessageID, "<>"); got != want {
 		t.Errorf("the send attempt kept the Message-ID %q, and the mail server received %q", got, want)
 	}
+}
+
+// sent publishes an InvitationIssued for the invited person, whose invitation Organization Access
+// answers as pending, waits until its email is recorded, and returns the event and its
+// notification.
+func sent(t *testing.T, n *instance, edge *internalListener, i invited) (event, string) {
+	t.Helper()
+	edge.organizationAccess.Know(i.id, valid(i.address))
+	issued := i.issued()
+	publish(t, issued)
+	n.recorded(t, n.notificationDeliveryOf(t, issued), 1)
+	return issued, n.notificationOf(t, issued)
+}
+
+// rescuedUncertain publishes an InvitationIssued for the invited person, pauses its first send
+// attempt by withholding the final reply after the content, and stages the run's rescue: the run
+// older than the rescue time and its attempt older than the send deadline. Once the rescued job has
+// recorded the attempt uncertain, it returns the reply that the paused run still waits for, and the
+// notification delivery.
+func rescuedUncertain(t *testing.T, n *instance, s settings, i invited) (*withheld, string) {
+	t.Helper()
+	held := withholdUntilReleased(t)
+	env.smtpProxy.serveNext(t, smtpSession{withhold: held})
+	issued := i.issued()
+	publish(t, issued)
+	notificationDelivery := n.notificationDeliveryOf(t, issued)
+	held.waitReceived(t)
+	outliveSendDeadline(t, s, notificationDelivery)
+	outliveRescueTime(t, s, notificationDelivery)
+	holdsAttempt(t, n.recorded(t, notificationDelivery, 1), "UNCERTAIN", "", 0, "UNCERTAIN")
+	return held, notificationDelivery
 }
 
 // sentAfter sends an email to another invitation of the organization and waits until the instance
@@ -173,16 +204,7 @@ func TestALateReplySettlesAnUncertainSend(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			s := defaults(t).set("send.attempts", 3).set("smtp.timeouts.content", "3m")
 			n, _, invitation := sendingScenario(t, s)
-			held := withholdUntilReleased(t)
-			env.smtpProxy.serveNext(t, smtpSession{withhold: held})
-			issued := invitation.issued()
-			publish(t, issued)
-			notificationDelivery := n.notificationDeliveryOf(t, issued)
-			held.waitReceived(t)
-
-			outliveSendDeadline(t, s, notificationDelivery)
-			outliveRescueTime(t, s, notificationDelivery)
-			holdsAttempt(t, n.recorded(t, notificationDelivery, 1), "UNCERTAIN", "", 0, "UNCERTAIN")
+			held, notificationDelivery := rescuedUncertain(t, n, s, invitation)
 			held.releaseWith(c.reply)
 			late := n.waitLogged(t, "a send attempt was recorded", "notification_delivery", notificationDelivery, "attempt", "1", "outcome", c.outcome)
 			holdsAttempt(t, late, c.outcome, "end-of-data", c.code, c.state)
@@ -216,8 +238,8 @@ func TestAnOutcomeThatCannotBeWrittenIsWrittenAgain(t *testing.T) {
 }
 
 // While smtp.tls requires TLS, a mail server that offers none receives no content and no
-// credential, and the send attempt is refused temporarily. Notifications has no SMTP credential yet,
-// so the scenario shows that no AUTH is sent at all.
+// credential, and the send attempt is refused temporarily. Notifications has no SMTP credential
+// yet, so the scenario shows that no AUTH is sent at all.
 func TestAMailServerWithoutTLSReceivesNothing(t *testing.T) {
 	n, _, invitation := sendingScenario(t, defaults(t))
 	plain := env.smtpProxy.offerNoTLS(t)

@@ -9,8 +9,8 @@ import (
 	"github.com/ancyloce/contelys-cloud-notifications/test/scenario/organizationaccess"
 )
 
-// pausedScenario is a running instance with send.paused set, which has accepted a new invitation, and
-// returns its notification delivery.
+// pausedScenario is a running instance with send.paused set, which has accepted a new invitation,
+// and returns its notification delivery.
 func pausedScenario(t *testing.T, s settings) (*instance, *internalListener, invited, string) {
 	t.Helper()
 	n, edge, invitation := sendingScenario(t, s.set("send.paused", true))
@@ -22,7 +22,7 @@ func pausedScenario(t *testing.T, s settings) (*instance, *internalListener, inv
 // resume clears send.paused without a restart.
 func resume(t *testing.T, n *instance, s settings) {
 	t.Helper()
-	rewriteConfig(t, n, s.set("send.paused", false))
+	applyLive(t, n, s.set("send.paused", false))
 }
 
 // An invitation revoked after the event was accepted gives SUPPRESSED at the check, and no email.

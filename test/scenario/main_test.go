@@ -4,10 +4,10 @@
 // (Notifications ADR 0002, "Test seams"). Each run starts PostgreSQL, Kafka and Mailpit at the test
 // baseline on one Docker network, and each scenario starts the image that the image target built,
 // with a database of its own. The test acts as the producers and as Edge's internal listener, whose
-// fakes of Identity and Organization Access run in this process as Go TLS servers that the container
-// reaches through Docker's host gateway. testcontainers-go removes the containers, also when a run
-// crashes, and the keys of the throwaway certificate authority live only in memory and inside the
-// containers.
+// fakes of Identity and Organization Access run in this process as Go TLS servers that the
+// container reaches through Docker's host gateway. testcontainers-go removes the containers, also
+// when a run crashes, and the keys of the throwaway certificate authority live only in memory and
+// inside the containers.
 package scenario
 
 import (

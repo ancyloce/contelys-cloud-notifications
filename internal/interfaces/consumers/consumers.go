@@ -41,8 +41,8 @@ type Invitations struct {
 
 // Handle is the inbox's handler of the subscription. An event of a type that Notifications does not
 // use is skipped, and commits its inbox marker alone. An event that cannot be decoded goes to the
-// dead letters. An error of the acceptance leaves the event to be delivered again. The lines that it
-// logs name the event and the notification delivery, never an address or a variable. The inbox
+// dead letters. An error of the acceptance leaves the event to be delivered again. The lines that
+// it logs name the event and the notification delivery, never an address or a variable. The inbox
 // commits the effect next: should that commit fail, the inbox logs that the record waits, and the
 // event is handed over and logged again.
 func (o Invitations) Handle(ctx context.Context, e inbox.Event) (inbox.Effect, error) {

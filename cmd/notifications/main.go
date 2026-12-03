@@ -15,6 +15,8 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"slices"
+	"strings"
 	"syscall"
 	"time"
 	_ "time/tzdata" // the image FROM scratch has no time-zone database
@@ -31,6 +33,7 @@ import (
 	"github.com/ancyloce/contelys-cloud-notifications/internal/infrastructure/kafka"
 	"github.com/ancyloce/contelys-cloud-notifications/internal/infrastructure/mail"
 	"github.com/ancyloce/contelys-cloud-notifications/internal/infrastructure/postgres"
+	"github.com/ancyloce/contelys-cloud-notifications/internal/interfaces/commands"
 )
 
 // slug is the deployable's slug, which names it in its telemetry and to its neighbours.
@@ -43,7 +46,8 @@ func main() {
 	os.Exit(run(context.Background(), os.Args[1:], os.Stdout))
 }
 
-const usage = "usage: notifications serve|health|show|list|recover -config <file> [arguments]"
+// usage names the subcommands: serve, health and the operator commands that commands.Names holds.
+var usage = "usage: notifications serve|health|" + strings.Join(commands.Names, "|") + " -config <file> [arguments]"
 
 // run runs one subcommand and returns the process's exit code. It writes its logs and its answer
 // to out.
@@ -57,15 +61,46 @@ func run(ctx context.Context, args []string, out io.Writer) int {
 		return serve(ctx, args[1:], out)
 	case "health":
 		return checkHealth(ctx, args[1:], out)
-	case "show", "list", "recover":
-		// The operator commands arrive in milestone M3 of Notifications' plan: show and list with
-		// ticket T15, recover with ticket T16.
-		fmt.Fprintf(out, "notifications %s: not built yet\n", args[0])
-		return 2
 	default:
+		if slices.Contains(commands.Names, args[0]) {
+			return operate(ctx, args[0], args[1:], out)
+		}
 		fmt.Fprintln(out, usage)
 		return 2
 	}
+}
+
+// operatorTimeout bounds an operator command.
+const operatorTimeout = 30 * time.Second
+
+// operate runs the operator command name against the database that the configuration file names.
+// It exits 0 once the command answered, 1 when the ledger holds no such notification or cannot
+// answer or write, and 2 for a command line or a configuration that it cannot use.
+func operate(ctx context.Context, name string, args []string, out io.Writer) int {
+	path, command, err := commands.Parse(name, args, out)
+	if err != nil {
+		return 2
+	}
+	store, err := config.Open(path, config.Options[settings]{Validate: validate, Live: live})
+	if err != nil {
+		fmt.Fprintf(out, "notifications %s: the configuration was refused: %v\n", name, err)
+		return 2
+	}
+	s := store.Current().Values
+	pool, err := postgres.Open(ctx, s.Database.URL, s.Database.PasswordFile)
+	if err != nil {
+		fmt.Fprintf(out, "notifications %s: %v\n", name, err)
+		return 2
+	}
+	defer pool.Close()
+	ledger, err := postgres.NewLedger(pool)
+	if err != nil {
+		fmt.Fprintf(out, "notifications %s: %v\n", name, err)
+		return 1
+	}
+	ctx, cancel := context.WithTimeout(ctx, operatorTimeout)
+	defer cancel()
+	return command.Run(ctx, ledger, out)
 }
 
 // configPath reads the -config flag of a subcommand.

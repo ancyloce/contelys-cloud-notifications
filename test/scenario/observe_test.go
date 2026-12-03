@@ -71,11 +71,31 @@ func (n *instance) notLogged(t *testing.T, msg string, attributes ...string) {
 	}
 }
 
+// acceptance waits until the instance accepted a notification whose log line holds the attribute
+// with the value, and returns that attribute of the line that it wants.
+func (n *instance) acceptance(t *testing.T, attribute, value, want string) string {
+	t.Helper()
+	return fmt.Sprint(n.waitLogged(t, "a notification was accepted", attribute, value)[want])
+}
+
 // notificationDeliveryOf waits until the instance accepted the event and returns its notification
 // delivery.
 func (n *instance) notificationDeliveryOf(t *testing.T, e event) string {
 	t.Helper()
-	return fmt.Sprint(n.waitLogged(t, "a notification was accepted", "event_id", e.id)["notification_delivery"])
+	return n.acceptance(t, "event_id", e.id, "notification_delivery")
+}
+
+// notificationOf waits until the instance accepted the event and returns its notification.
+func (n *instance) notificationOf(t *testing.T, e event) string {
+	t.Helper()
+	return n.acceptance(t, "event_id", e.id, "notification")
+}
+
+// notificationWith waits until the instance accepted the notification that holds the notification
+// delivery, and returns it.
+func (n *instance) notificationWith(t *testing.T, notificationDelivery string) string {
+	t.Helper()
+	return n.acceptance(t, "notification_delivery", notificationDelivery, "notification")
 }
 
 // waitLogged waits until the instance's log holds a line that logged finds, and returns it.

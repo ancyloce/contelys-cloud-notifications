@@ -20,6 +20,7 @@ import (
 	"github.com/ancyloce/contelys-cloud-libs-service/tokens"
 
 	"github.com/ancyloce/contelys-cloud-notifications/internal/application/acceptance"
+	"github.com/ancyloce/contelys-cloud-notifications/internal/application/retention"
 	"github.com/ancyloce/contelys-cloud-notifications/internal/application/sending"
 	"github.com/ancyloce/contelys-cloud-notifications/internal/application/templates"
 	"github.com/ancyloce/contelys-cloud-notifications/internal/domain/notifications"
@@ -55,20 +56,20 @@ type consumerAndJobs struct {
 	logger   *slog.Logger
 }
 
-// sendTiming returns the send queue's job timeout and rescue time for the send deadline. A run checks
-// the recipient, with a workload token and one more of each after a 401, makes one send attempt
-// within the send deadline and records its outcome. River rescues a run that took longer than its
-// timeout only after the rescue time, which is therefore longer. Every term is positive, so the
-// send deadline is shorter than the job timeout, and the job timeout than the rescue time, for any
-// configured timeouts.
+// sendTiming returns the send queue's job timeout and rescue time for the send deadline. A run
+// checks the recipient, with a workload token and one more of each after a 401, makes one send
+// attempt within the send deadline and records its outcome. River rescues a run that took longer
+// than its timeout only after the rescue time, which is therefore longer. Every term is positive,
+// so the send deadline is shorter than the job timeout, and the job timeout than the rescue time,
+// for any configured timeouts.
 func sendTiming(deadline time.Duration) (timeout, rescueAfter time.Duration) {
 	check := 2 * (tokenTimeout + organizationaccess.CallTimeout)
 	timeout = check + deadline + recordWithin
 	return timeout, timeout + time.Minute
 }
 
-// newConsumerAndJobs builds the consumer and the send jobs over the ledger, with the clients of the
-// neighbours that they ask through Edge's internal listener.
+// newConsumerAndJobs builds the consumer, the send jobs and the periodic jobs over the ledger, with
+// the clients of the neighbours that they ask through Edge's internal listener.
 func newConsumerAndJobs(logger *slog.Logger, store *config.Store[settings], pool *pgxpool.Pool, ledger *postgres.Ledger, catalogue *templates.Catalogue) (*consumerAndJobs, error) {
 	s := store.Current().Values
 	meter := otel.Meter(meterName)
@@ -133,6 +134,11 @@ func newConsumerAndJobs(logger *slog.Logger, store *config.Store[settings], pool
 		}
 	}, logger, renderRefused)
 
+	retainer := retention.New(ledger, func() retention.Periods {
+		v := store.Current().Values
+		return retention.Periods{PersonalData: v.Retention.PersonalData, Identities: v.Retention.Identities}
+	}, logger)
+
 	timeout, rescueAfter := sendTiming(deadline)
 	workers := river.NewWorkers()
 	jobs.Register(workers, sender, timeout)
@@ -142,7 +148,7 @@ func newConsumerAndJobs(logger *slog.Logger, store *config.Store[settings], pool
 			river.QueueDefault: {Concurrency: 1},
 			sending.Queue:      {Concurrency: s.Send.Concurrency},
 		},
-		Periodic:    []jobqueue.Periodic{inbox.Purging(workers, pool)},
+		Periodic:    []jobqueue.Periodic{inbox.Purging(workers, pool), jobs.Retaining(workers, retainer)},
 		RescueAfter: rescueAfter,
 		Logger:      logger,
 	})

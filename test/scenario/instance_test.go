@@ -5,7 +5,9 @@ package scenario
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"crypto/tls"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -214,6 +216,28 @@ func rewriteConfig(t *testing.T, n *instance, s settings) {
 	if err := n.container.CopyToContainer(context.Background(), config, configDir+"/config.yaml", 0o644); err != nil {
 		t.Fatalf("rewrite Notifications config: %v", err)
 	}
+}
+
+// applyWithin bounds how long an instance takes to apply a live change of its configuration, which
+// its configuration store reads again every second.
+const applyWithin = 30 * time.Second
+
+// applyLive rewrites the instance's configuration under a new revision, and waits until the
+// instance has applied it without a restart.
+func applyLive(t *testing.T, n *instance, s settings) {
+	t.Helper()
+	next := make([]byte, 20)
+	if _, err := rand.Read(next); err != nil {
+		t.Fatal(err)
+	}
+	s["revision"] = hex.EncodeToString(next)
+	rewriteConfig(t, n, s)
+	poll(t, applyWithin, 200*time.Millisecond, func() (string, bool) {
+		applied := n.revision(t)
+		return applied, applied == s["revision"]
+	}, func(applied string) string {
+		return fmt.Sprintf("the instance applies the revision %s, not %s", applied, s["revision"])
+	})
 }
 
 // stopInstance stops the instance as an orchestrator does, with SIGTERM and time to stop, and

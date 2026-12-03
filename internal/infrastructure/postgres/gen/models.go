@@ -41,6 +41,7 @@ type NotificationDelivery struct {
 	Revision       int64
 	NextAttemptAt  time.Time
 	ExpiresAt      time.Time
+	FinalAt        *time.Time
 }
 
 type SendAttempt struct {

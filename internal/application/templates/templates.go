@@ -242,9 +242,10 @@ type Message struct {
 }
 
 // Render renders the template version that frozen names, with the frozen variables and a link
-// under linksBase for the recipient. It is refused, with an error for which Reason answers why, when the
-// image lacks that version, when its digest differs from the frozen one, when a variable is not
-// one that the metadata lists or one is missing, or when the subject would hold a line break.
+// under linksBase for the recipient. It is refused, with an error for which Reason answers why,
+// when the image lacks that version, when its digest differs from the frozen one, when a variable
+// is not one that the metadata lists or one is missing, or when the subject would hold a line
+// break.
 func (c *Catalogue) Render(frozen notifications.Template, variables map[string]string, recipient, linksBase string) (Message, error) {
 	t, ok := c.templates[version{key: frozen.Key, version: frozen.Version, locale: frozen.Locale}]
 	if !ok {

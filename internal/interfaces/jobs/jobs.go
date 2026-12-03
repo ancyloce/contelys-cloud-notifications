@@ -10,6 +10,9 @@ import (
 
 	"github.com/riverqueue/river"
 
+	"github.com/ancyloce/contelys-cloud-libs-service/jobqueue"
+
+	"github.com/ancyloce/contelys-cloud-notifications/internal/application/retention"
 	"github.com/ancyloce/contelys-cloud-notifications/internal/application/sending"
 )
 
@@ -38,4 +41,13 @@ func (w *send) Work(ctx context.Context, job *river.Job[sending.Job]) error {
 		return river.JobSnooze(wait)
 	}
 	return nil
+}
+
+// Retaining adds the worker of the periodic job of the retention periods to workers, and returns
+// the job for jobqueue.New, which runs it every retention.Every on one instance at a time.
+func Retaining(workers *river.Workers, retainer *retention.Retainer) jobqueue.Periodic {
+	river.AddWorker(workers, river.WorkFunc(func(ctx context.Context, _ *river.Job[retention.Job]) error {
+		return retainer.Run(ctx)
+	}))
+	return jobqueue.Periodic{Every: retention.Every, Args: retention.Job{}}
 }

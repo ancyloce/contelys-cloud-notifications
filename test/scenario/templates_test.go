@@ -53,8 +53,8 @@ func TestARenderThatDiffersFromWhatWasFrozenIsRefused(t *testing.T) {
 	}
 }
 
-// Markup in an organization's name reaches the HTML body escaped, and every link in the email points
-// under links.base.
+// Markup in an organization's name reaches the HTML body escaped, and every link in the email
+// points under links.base.
 func TestAnEmailEscapesTheOrganizationNameAndLinksUnderTheBase(t *testing.T) {
 	_, edge, invitation := sendingScenario(t, defaults(t))
 	lookup := valid(invitation.address)

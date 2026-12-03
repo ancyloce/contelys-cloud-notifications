@@ -198,6 +198,18 @@ func committedOffset(t *testing.T, record *kgo.Record) int64 {
 	return 0
 }
 
+// waitCommittedPast waits until the consumer group has committed an offset past record, which the
+// failure message names as what.
+func waitCommittedPast(t *testing.T, record *kgo.Record, what string) {
+	t.Helper()
+	poll(t, observeFor, 200*time.Millisecond, func() (int64, bool) {
+		committed := committedOffset(t, record)
+		return committed, committed > record.Offset
+	}, func(committed int64) string {
+		return fmt.Sprintf("the offset after %s was never committed: %d", what, committed)
+	})
+}
+
 // rewind commits record's own offset for the consumer group, which must be empty, so that the next
 // consumer reads record again: what a stop after the acceptance commit and before the offset
 // commit leaves.
