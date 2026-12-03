@@ -122,9 +122,9 @@ func produce(t *testing.T, client *kgo.Client, records []*kgo.Record) {
 const invitationsGroup = "notifications.invitations"
 
 // groupSettlesWithin bounds how long the consumer group takes to settle after a member left it
-// without a word, as an instance that is killed while it joins the group does. Its session holds the
-// group for up to franz-go's default session timeout, 45 s, and the rebalance that follows waits for
-// up to its default rebalance timeout, 60 s.
+// without a word, as an instance that is killed while it joins the group does. Its session holds
+// the group for up to franz-go's default session timeout, 45 s, and the rebalance that follows
+// waits for up to its default rebalance timeout, 60 s.
 const groupSettlesWithin = 2 * time.Minute
 
 // waitGroup waits until the consumer group is in state with members members, each of which holds
