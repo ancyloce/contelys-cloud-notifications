@@ -91,6 +91,24 @@ type Ledger interface {
 	Recover(ctx context.Context, rule notifications.Restore, audit Audit) (Recovery, error)
 }
 
+// Show is notifications show of a notification by its identifier: the notification and what
+// became of each of its notification deliveries, or ErrNotFound. It only reads.
+func Show(ctx context.Context, ledger Ledger, id string) (Notification, error) {
+	return ledger.Notification(ctx, id)
+}
+
+// ShowEvent is notifications show of a notification by its event, which the producer and the event
+// identifier name, or ErrNotFound. It only reads.
+func ShowEvent(ctx context.Context, ledger Ledger, producer, eventID string) (Notification, error) {
+	return ledger.NotificationOfEvent(ctx, producer, eventID)
+}
+
+// List is notifications list: the notification deliveries of the recipient, a principal or an
+// invitation, newest notification first. It only reads.
+func List(ctx context.Context, ledger Ledger, recipient string) ([]Listed, error) {
+	return ledger.NotificationsOf(ctx, recipient)
+}
+
 // RecoverCommand is the name of notifications recover, which its audit records.
 const RecoverCommand = "recover"
 
