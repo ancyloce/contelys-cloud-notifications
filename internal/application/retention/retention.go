@@ -54,35 +54,36 @@ type Deleted struct {
 // Store deletes from the ledger what the retention periods let go.
 type Store interface {
 	// Delete deletes, in one transaction: the address of each notification delivery that reached
-	// its final state before personalDataBefore, with the reply texts of its send attempts, the
-	// variables of each notification whose notification deliveries all did, and each notification
-	// accepted before identitiesBefore whose notification deliveries all did, with its notification
-	// deliveries and send attempts.
+	// its final state before personalDataBefore and the reply texts of its send attempts, also
+	// those recorded after its address was deleted, the variables of each notification whose
+	// notification deliveries all did, and each notification accepted before identitiesBefore
+	// whose notification deliveries all did, with its notification deliveries and send attempts.
 	Delete(ctx context.Context, personalDataBefore, identitiesBefore time.Time) (Deleted, error)
 }
 
-// Service runs the periodic job.
-type Service struct {
+// Retainer is the use case of the periodic job: it applies the retention periods in force to the
+// ledger.
+type Retainer struct {
 	store   Store
 	periods func() Periods
 	logger  *slog.Logger
 }
 
-// New returns the periodic job over the store, with the periods in force at each run.
-func New(store Store, periods func() Periods, logger *slog.Logger) *Service {
-	return &Service{store: store, periods: periods, logger: logger}
+// New returns the retainer over the store, with the periods in force at each run.
+func New(store Store, periods func() Periods, logger *slog.Logger) *Retainer {
+	return &Retainer{store: store, periods: periods, logger: logger}
 }
 
 // Run deletes what the periods in force let go, and logs what it deleted, by counts alone.
-func (s *Service) Run(ctx context.Context) error {
-	periods := s.periods()
+func (r *Retainer) Run(ctx context.Context) error {
+	periods := r.periods()
 	now := time.Now()
-	deleted, err := s.store.Delete(ctx, now.Add(-periods.PersonalData), now.Add(-periods.Identities))
+	deleted, err := r.store.Delete(ctx, now.Add(-periods.PersonalData), now.Add(-periods.Identities))
 	if err != nil {
 		return fmt.Errorf("retention: %w", err)
 	}
 	if deleted != (Deleted{}) {
-		s.logger.InfoContext(ctx, "the retention periods deleted what had expired", "addresses", deleted.Addresses,
+		r.logger.InfoContext(ctx, "the retention periods deleted what had expired", "addresses", deleted.Addresses,
 			"variables", deleted.Variables, "notifications", deleted.Notifications)
 	}
 	return nil
