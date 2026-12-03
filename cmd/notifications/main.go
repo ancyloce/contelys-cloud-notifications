@@ -16,6 +16,7 @@ import (
 	"os"
 	"os/signal"
 	"slices"
+	"strings"
 	"syscall"
 	"time"
 	_ "time/tzdata" // the image FROM scratch has no time-zone database
@@ -45,7 +46,8 @@ func main() {
 	os.Exit(run(context.Background(), os.Args[1:], os.Stdout))
 }
 
-const usage = "usage: notifications serve|health|show|list|recover -config <file> [arguments]"
+// usage names the subcommands: serve, health and the operator commands that commands.Names holds.
+var usage = "usage: notifications serve|health|" + strings.Join(commands.Names, "|") + " -config <file> [arguments]"
 
 // run runs one subcommand and returns the process's exit code. It writes its logs and its answer
 // to out.
