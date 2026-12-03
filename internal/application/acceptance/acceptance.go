@@ -1,7 +1,8 @@
-// Package acceptance turns one decoded event into a notification: it skips a repeat, resolves the
-// recipient outside any transaction, and freezes what the email will say (spec, "Accepting an
-// event"). The inbox consumer then commits the notification, its notification deliveries and their
-// send jobs with the event's inbox marker.
+// Package acceptance turns one decoded event into what Notifications commits for it (spec,
+// "Accepting an event"). An event that names a recipient gives a notification: acceptance skips a
+// repeat, resolves the recipient outside any transaction, and freezes what the email will say. A
+// PrincipalErased gives the principal's erasure. The inbox consumer then commits either with the
+// event's inbox marker.
 package acceptance
 
 import (
@@ -91,4 +92,11 @@ func (s *Service) InvitationIssued(ctx context.Context, e Event, invitation stri
 		AcceptedAt:             now,
 		NotificationDeliveries: []notifications.NotificationDelivery{delivery},
 	}, nil
+}
+
+// PrincipalErased accepts a PrincipalErased of the principal: it gives the principal's erasure from
+// Notifications' ledger, by the domain's rule. It asks no neighbour, so it cannot fail, and the
+// erasure is the same however often the event is accepted.
+func PrincipalErased(principal string) notifications.Erasure {
+	return notifications.ErasureOf(principal)
 }

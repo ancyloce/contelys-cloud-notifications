@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -33,8 +34,9 @@ import (
 )
 
 const (
-	// consumerBackoff is how long the consumer waits before it hands over again an event whose
-	// acceptance failed, as while a lookup cannot be answered.
+	// consumerBackoff is how long each consumer waits before it hands over again an event whose
+	// acceptance failed, as while a lookup cannot be answered, or whose effect did not commit, as an
+	// erasure's may not.
 	consumerBackoff = 2 * time.Second
 	// tokenTimeout bounds each request of a workload token from Identity.
 	tokenTimeout = 5 * time.Second
@@ -48,12 +50,12 @@ const (
 )
 
 // consumerAndJobs is what serve runs beside its health endpoints once the migrations have applied:
-// the inbox consumer of Organization Access's organization family and the River client of the send
-// jobs, which it starts and stops together.
+// the inbox consumers of Organization Access's organization family and of Identity's principal
+// family, and the River client of the send jobs, which it starts and stops together.
 type consumerAndJobs struct {
-	jobs     postgres.Jobs
-	consumer *inbox.Consumer
-	logger   *slog.Logger
+	jobs      postgres.Jobs
+	consumers []*inbox.Consumer
+	logger    *slog.Logger
 }
 
 // sendTiming returns the send queue's job timeout and rescue time for the send deadline. A run
@@ -68,8 +70,8 @@ func sendTiming(deadline time.Duration) (timeout, rescueAfter time.Duration) {
 	return timeout, timeout + time.Minute
 }
 
-// newConsumerAndJobs builds the consumer, the send jobs and the periodic jobs over the ledger, with
-// the clients of the neighbours that they ask through Edge's internal listener.
+// newConsumerAndJobs builds the consumers, the send jobs and the periodic jobs over the ledger,
+// with the clients of the neighbours that they ask through Edge's internal listener.
 func newConsumerAndJobs(logger *slog.Logger, store *config.Store[settings], pool *pgxpool.Pool, ledger *postgres.Ledger, catalogue *templates.Catalogue) (*consumerAndJobs, error) {
 	s := store.Current().Values
 	meter := otel.Meter(meterName)
@@ -156,39 +158,55 @@ func newConsumerAndJobs(logger *slog.Logger, store *config.Store[settings], pool
 		return nil, err
 	}
 
-	skipped, err := meter.Int64Counter("notifications.events.skipped", metric.WithUnit("{event}"),
+	skippedEvents, err := meter.Int64Counter("notifications.events.skipped", metric.WithUnit("{event}"),
 		metric.WithDescription("The events of a subscribed family that Notifications does not use, by event type."))
 	if err != nil {
 		return nil, err
 	}
-	invitationsHandler := consumers.Invitations{
-		Decode: events.Organization,
-		Accept: acceptance.New(ledger, invitations, catalogue).InvitationIssued,
-		Record: postgres.NewRecorder(client).Record,
-		Skipped: func(ctx context.Context, eventType string) {
-			skipped.Add(ctx, 1, metric.WithAttributes(attribute.String("event.type", eventType)))
-		},
-		Logger: logger,
+	skipped := func(ctx context.Context, eventType string) {
+		skippedEvents.Add(ctx, 1, metric.WithAttributes(attribute.String("event.type", eventType)))
 	}
-	consumer, err := inbox.New(pool, inbox.Options{
+	invitationsHandler := consumers.Invitations{
+		Decode:  events.Organization,
+		Accept:  acceptance.New(ledger, invitations, catalogue).InvitationIssued,
+		Record:  postgres.NewRecorder(client).Record,
+		Skipped: skipped,
+		Logger:  logger,
+	}
+	invitationsConsumer, err := inbox.New(pool, inbox.Options{
 		Subscriber: slug, Subscription: consumers.InvitationsSubscription, Topic: consumers.OrganizationTopic,
 		Brokers: s.Kafka.Brokers, Backoff: consumerBackoff, Logger: logger,
 	}, invitationsHandler.Handle)
 	if err != nil {
 		return nil, err
 	}
-	return &consumerAndJobs{jobs: client, consumer: consumer, logger: logger}, nil
+	// The subscription "principals" starts from the position that Notifications' database records,
+	// never from the offset committed to Kafka, so that a restored database applies again every
+	// erasure after the point it was restored to (design, section 03).
+	principalsHandler := consumers.Principals{Decode: events.Principal, Erase: postgres.Erase, Skipped: skipped, Logger: logger}
+	principalsConsumer, err := inbox.New(pool, inbox.Options{
+		Subscriber: slug, Subscription: consumers.PrincipalsSubscription, Topic: consumers.PrincipalTopic,
+		Brokers: s.Kafka.Brokers, Backoff: consumerBackoff, KeepPosition: true, Logger: logger,
+	}, principalsHandler.Handle)
+	if err != nil {
+		return nil, err
+	}
+	return &consumerAndJobs{jobs: client, consumers: []*inbox.Consumer{invitationsConsumer, principalsConsumer}, logger: logger}, nil
 }
 
-// run works the send jobs and consumes the subscription until ctx ends. It then leaves the
-// consumer group, so that another instance takes the partitions at once, and lets the runs of the
+// run works the send jobs and consumes the subscriptions until ctx ends. Each consumer then leaves
+// its consumer group, so that another instance takes the partitions at once, and the runs of the
 // send jobs end, within stopWithin.
 func (c *consumerAndJobs) run(ctx context.Context) {
 	if err := c.jobs.Start(context.WithoutCancel(ctx)); err != nil {
 		c.logger.Error("the send jobs cannot start", "error", err)
 		return
 	}
-	c.consumer.Run(ctx)
+	var consuming sync.WaitGroup
+	for _, consumer := range c.consumers {
+		consuming.Go(func() { consumer.Run(ctx) })
+	}
+	consuming.Wait()
 	stopping, cancel := context.WithTimeout(context.WithoutCancel(ctx), stopWithin)
 	defer cancel()
 	if err := c.jobs.Stop(stopping); err != nil {

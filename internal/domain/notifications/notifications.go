@@ -47,6 +47,21 @@ func AfterRestore() Restore {
 	return Restore{From: []State{Ready, Sending}, To: Uncertain, Outcome: OutcomeUncertain}
 }
 
+// Erasure is the erasure of a recipient from Notifications' ledger: the address of each of the
+// recipient's notification deliveries is deleted, with the reply texts of its send attempts, in
+// which a mail server may repeat the address, and each one in the state From takes the state To.
+type Erasure struct {
+	Recipient Recipient
+	From, To  State
+}
+
+// ErasureOf is the erasure of an erased principal (spec, "Accepting an event"). A notification
+// delivery still Ready is recorded Suppressed, so that its send job sends nothing to the principal.
+// One that is Sending keeps its state, and its send attempt ends as the sending rules give.
+func ErasureOf(principal string) Erasure {
+	return Erasure{Recipient: Recipient{Kind: Principal, ID: principal}, From: Ready, To: Suppressed}
+}
+
 // RecipientKind says what a recipient's identifier names.
 type RecipientKind string
 

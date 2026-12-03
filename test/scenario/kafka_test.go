@@ -127,13 +127,20 @@ const invitationsGroup = "notifications.invitations"
 // waits for up to its default rebalance timeout, 60 s.
 const groupSettlesWithin = 2 * time.Minute
 
-// waitGroup waits until the consumer group is in state with members members, each of which holds
-// at least one partition of the organization topic.
+// waitGroup waits until the consumer group of the subscription "invitations" is in state with
+// members members, each of which holds at least one partition of the organization topic.
 func waitGroup(t *testing.T, state string, members int) {
+	t.Helper()
+	waitGroupOf(t, invitationsGroup, organizationTopic, state, members)
+}
+
+// waitGroupOf waits until the consumer group is in state with members members, each of which holds
+// at least one partition of the topic.
+func waitGroupOf(t *testing.T, consumerGroup, topicName, state string, members int) {
 	t.Helper()
 	poll(t, groupSettlesWithin, 200*time.Millisecond, func() ([]int, bool) {
 		request := kmsg.NewPtrDescribeGroupsRequest()
-		request.Groups = []string{invitationsGroup}
+		request.Groups = []string{consumerGroup}
 		response, err := request.RequestWith(context.Background(), kafkaClient(t))
 		if err != nil || len(response.Groups) != 1 {
 			return nil, false
@@ -147,7 +154,7 @@ func waitGroup(t *testing.T, state string, members int) {
 			}
 			partitions := 0
 			for _, topic := range assignment.Topics {
-				if topic.Topic == organizationTopic {
+				if topic.Topic == topicName {
 					partitions += len(topic.Partitions)
 				}
 			}
@@ -158,7 +165,7 @@ func waitGroup(t *testing.T, state string, members int) {
 		}
 		return held, group.State == state && len(group.Members) == members
 	}, func(last []int) string {
-		return fmt.Sprintf("the group %s never was %s with %d members holding partitions: %v", invitationsGroup, state, members, last)
+		return fmt.Sprintf("the group %s never was %s with %d members holding partitions: %v", consumerGroup, state, members, last)
 	})
 }
 
@@ -176,20 +183,26 @@ func topicID(t *testing.T, name string) [16]byte {
 	return response.Topics[0].TopicID
 }
 
-// committedOffset is the offset that the consumer group committed for record's partition: the
-// next record that the group reads there.
+// committedOffset is the offset that the consumer group of the subscription "invitations" committed
+// for record's partition: the next record that the group reads there.
 func committedOffset(t *testing.T, record *kgo.Record) int64 {
+	t.Helper()
+	return committedOffsetIn(t, invitationsGroup, record)
+}
+
+// committedOffsetIn is the offset that the consumer group committed for record's partition.
+func committedOffsetIn(t *testing.T, consumerGroup string, record *kgo.Record) int64 {
 	t.Helper()
 	request := kmsg.NewPtrOffsetFetchRequest()
 	group := kmsg.NewOffsetFetchRequestGroup()
-	group.Group = invitationsGroup
+	group.Group = consumerGroup
 	topic := kmsg.NewOffsetFetchRequestGroupTopic()
 	topic.Topic, topic.TopicID, topic.Partitions = record.Topic, topicID(t, record.Topic), []int32{record.Partition}
 	group.Topics = append(group.Topics, topic)
 	request.Groups = append(request.Groups, group)
 	response, err := request.RequestWith(context.Background(), kafkaClient(t))
 	if err != nil {
-		t.Fatalf("the offsets of %s: %v", invitationsGroup, err)
+		t.Fatalf("the offsets of %s: %v", consumerGroup, err)
 	}
 	for _, group := range response.Groups {
 		for _, topic := range group.Topics {
@@ -200,16 +213,23 @@ func committedOffset(t *testing.T, record *kgo.Record) int64 {
 			}
 		}
 	}
-	t.Fatalf("%s committed no offset for partition %d", invitationsGroup, record.Partition)
+	t.Fatalf("%s committed no offset for partition %d", consumerGroup, record.Partition)
 	return 0
 }
 
-// waitCommittedPast waits until the consumer group has committed an offset past record, which the
-// failure message names as what.
+// waitCommittedPast waits until the consumer group of the subscription "invitations" has committed
+// an offset past record, which the failure message names as what.
 func waitCommittedPast(t *testing.T, record *kgo.Record, what string) {
 	t.Helper()
+	waitCommittedPastIn(t, invitationsGroup, record, what)
+}
+
+// waitCommittedPastIn waits until the consumer group has committed an offset past record, which the
+// failure message names as what.
+func waitCommittedPastIn(t *testing.T, consumerGroup string, record *kgo.Record, what string) {
+	t.Helper()
 	poll(t, observeFor, 200*time.Millisecond, func() (int64, bool) {
-		committed := committedOffset(t, record)
+		committed := committedOffsetIn(t, consumerGroup, record)
 		return committed, committed > record.Offset
 	}, func(committed int64) string {
 		return fmt.Sprintf("the offset after %s was never committed: %d", what, committed)

@@ -1,10 +1,11 @@
-# The Go types of the organization event family of Organization Access, generated from the contracts
-# module by buf with protoc-gen-go at pinned versions, and committed under gen/ (Notifications
-# ADR 0002).
+# The Go types of the organization event family of Organization Access and the principal event
+# family of Identity, generated from the contracts module by buf with protoc-gen-go at pinned
+# versions, and committed under gen/ (Notifications ADR 0002).
 version: v2
 plugins:
   - local: ["go", "run", "google.golang.org/protobuf/cmd/protoc-gen-go@v1.36.12"]
     out: .
     opt:
       - Mcontelys/organization_access/v1/organization.proto=github.com/ancyloce/contelys-cloud-notifications/internal/infrastructure/events/gen
+      - Mcontelys/identity/v1/principal.proto=github.com/ancyloce/contelys-cloud-notifications/internal/infrastructure/events/gen
       - module=github.com/ancyloce/contelys-cloud-notifications/internal/infrastructure/events

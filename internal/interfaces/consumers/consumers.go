@@ -22,6 +22,14 @@ const (
 	OrganizationTopic       = "organization-access.organization"
 )
 
+// The subscription to Identity's principal family, which keeps its position in Notifications'
+// database, so that a restore reads again every erasure after the point it was restored to.
+const (
+	// PrincipalsSubscription names it within Notifications, and PrincipalTopic is its topic.
+	PrincipalsSubscription = "principals"
+	PrincipalTopic         = "identity.principal"
+)
+
 // Invitations handles the subscription "invitations" to Organization Access's organization family,
 // of which Notifications uses InvitationIssued alone.
 type Invitations struct {
@@ -69,4 +77,37 @@ func (o Invitations) Handle(ctx context.Context, e inbox.Event) (inbox.Effect, e
 			"template_version", n.Template.Version, "recipient_kind", string(d.Recipient.Kind), "state", string(d.State))
 	}
 	return o.Record(*n), nil
+}
+
+// Principals handles the subscription "principals" to Identity's principal family, of which
+// Notifications uses PrincipalErased alone.
+type Principals struct {
+	// Decode reads an event of the family: the principal of a PrincipalErased, and used false for
+	// every other type.
+	Decode func(eventType string, value []byte) (principal string, used bool, err error)
+	// Erase is the effect that commits the erasure that the acceptance of a PrincipalErased gives.
+	Erase func(notifications.Erasure) inbox.Effect
+	// Skipped counts an event skipped, by its event type, as Invitations' does.
+	Skipped func(ctx context.Context, eventType string)
+	Logger  *slog.Logger
+}
+
+// Handle is the inbox's handler of the subscription. An event of a type that Notifications does not
+// use is skipped, and commits its inbox marker alone. An event that cannot be decoded goes to the
+// dead letters. A PrincipalErased gives the principal's erasure, which the inbox commits with its
+// inbox marker. The lines that it logs name the event, never the principal. The inbox commits the
+// effect next: should that commit fail, the inbox logs that the record waits, and the event is
+// handed over and logged again.
+func (p Principals) Handle(ctx context.Context, e inbox.Event) (inbox.Effect, error) {
+	principal, used, err := p.Decode(e.Type, e.Value)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", inbox.ErrUndecodable, err)
+	}
+	if !used {
+		p.Skipped(ctx, e.Type)
+		p.Logger.InfoContext(ctx, "an event was skipped", "producer", e.Source, "event_id", e.ID, "event_type", e.Type)
+		return nil, nil
+	}
+	p.Logger.InfoContext(ctx, "an erasure was applied", "producer", e.Source, "event_id", e.ID, "event_type", e.Type)
+	return p.Erase(acceptance.PrincipalErased(principal)), nil
 }
