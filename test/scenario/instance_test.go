@@ -218,6 +218,10 @@ func rewriteConfig(t *testing.T, n *instance, s settings) {
 	}
 }
 
+// applyWithin bounds how long an instance takes to apply a live change of its configuration, which
+// its configuration store reads again every second.
+const applyWithin = 30 * time.Second
+
 // applyLive rewrites the instance's configuration under a new revision, and waits until the
 // instance has applied it without a restart.
 func applyLive(t *testing.T, n *instance, s settings) {
@@ -228,7 +232,7 @@ func applyLive(t *testing.T, n *instance, s settings) {
 	}
 	s["revision"] = hex.EncodeToString(next)
 	rewriteConfig(t, n, s)
-	poll(t, 30*time.Second, 200*time.Millisecond, func() (string, bool) {
+	poll(t, applyWithin, 200*time.Millisecond, func() (string, bool) {
 		applied := n.revision(t)
 		return applied, applied == s["revision"]
 	}, func(applied string) string {

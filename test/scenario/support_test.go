@@ -128,10 +128,10 @@ func TestTheOperatorCommandsTellEveryOutcomeApart(t *testing.T) {
 		if got[0] != want {
 			t.Errorf("the %s notification delivery shows the send attempt %+v, not %+v:\n%s", state, got[0], want, output)
 		}
-		for _, at := range slices.Concat(values(output, "started at"), values(output, "ended at")) {
-			if at == "-" {
-				t.Errorf("the %s notification delivery's send attempt lacks a time:\n%s", state, output)
-			}
+		started, ended := values(output, "started at"), values(output, "ended at")
+		if len(started) != 1 || len(ended) != 1 || slices.Contains(slices.Concat(started, ended), "-") {
+			t.Errorf("the %s notification delivery's send attempt shows the start %v and the end %v, not one time each:\n%s",
+				state, started, ended, output)
 		}
 	}
 	for _, state := range []string{"SUPPRESSED", "EXPIRED"} {
@@ -154,6 +154,12 @@ func TestTheOperatorCommandsTellEveryOutcomeApart(t *testing.T) {
 	// A notification is found by its event too: the producer and the event identifier.
 	if byEvent := shown(t, s, "-event", organizationAccess+"/"+uncertainEvent.id); byEvent != outputs["UNCERTAIN"] {
 		t.Errorf("show -event printed\n%s\nand show by identifier\n%s", byEvent, outputs["UNCERTAIN"])
+	}
+	// -config may precede the identifier too, as the usage prints it.
+	if code, output := commandLine(t, s, slices.Concat([]string{"show"}, configFlag, []string{notifications["UNCERTAIN"]})...); code != 0 ||
+		output != outputs["UNCERTAIN"] {
+		t.Errorf("show -config <file> <notification id> exited %d and printed\n%s\nand show <notification id> -config <file>\n%s",
+			code, output, outputs["UNCERTAIN"])
 	}
 	for _, args := range [][]string{{"00000000-0000-4000-8000-000000000000"}, {"-event", organizationAccess + "/absent"}} {
 		if code, output := command(t, s, "show", args...); code != 1 {

@@ -29,9 +29,9 @@ func (n *instance) waitDeleted(t *testing.T, want deleted) {
 	poll(t, retentionWithin, time.Second, func() (deleted, bool) {
 		var got deleted
 		for _, line := range n.logged(t, "the retention periods deleted what had expired") {
-			got.addresses += count(line, "addresses")
-			got.variables += count(line, "variables")
-			got.notifications += count(line, "notifications")
+			got.addresses += count(t, line, "addresses")
+			got.variables += count(t, line, "variables")
+			got.notifications += count(t, line, "notifications")
 		}
 		return got, got.addresses >= want.addresses && got.variables >= want.variables && got.notifications >= want.notifications
 	}, func(got deleted) string {
@@ -39,8 +39,13 @@ func (n *instance) waitDeleted(t *testing.T, want deleted) {
 	})
 }
 
-func count(line logLine, name string) int {
-	c, _ := strconv.Atoi(fmt.Sprint(line[name]))
+// count is the count that the log line gives name. It fails the scenario unless the line gives one.
+func count(t *testing.T, line logLine, name string) int {
+	t.Helper()
+	c, err := strconv.Atoi(fmt.Sprint(line[name]))
+	if err != nil {
+		t.Fatalf("the log line gives %s no count: %v\n%v", name, err, line)
+	}
 	return c
 }
 
@@ -85,6 +90,39 @@ func TestPersonalDataExpiresAndAReplayIsStillARepeat(t *testing.T) {
 	if got := len(messagesTo(t, invitation.address)); got != 1 {
 		t.Errorf("the replay sent the invited person %d emails, not one", got)
 	}
+}
+
+// A reply that settles an uncertain send after retention.personalData deleted the notification
+// delivery's address still records its reply text, in which a mail server may repeat the address.
+// That reply text is deleted too, once retention.personalData has passed since the state that the
+// reply settled, although the address is gone already. The run is paused and rescued as in
+// TestALateReplySettlesAnUncertainSend, its content timeout long enough to outlast the rescue and a
+// run of the periodic job.
+func TestAReplyTextRecordedAfterItsAddressWasDeletedExpiresToo(t *testing.T) {
+	s := defaults(t).set("smtp.timeouts.content", "8m").set("retention.personalData", "240h")
+	n, _, invitation := sendingScenario(t, s)
+	held, notificationDelivery := rescuedUncertain(t, n, s, invitation)
+	notification := n.notificationWith(t, notificationDelivery)
+	acceptedAgo(t, s, notification, 15*day)
+	settledAgo(t, s, notification, 15*day)
+	n.waitDeleted(t, deleted{addresses: 1})
+
+	held.releaseWith("")
+	n.waitLogged(t, "a send attempt was recorded", "notification_delivery", notificationDelivery, "attempt", "1", "outcome", "ACCEPTED")
+	output := shown(t, s, notification)
+	if address, replyText := values(output, "address"), values(output, "reply text"); !slices.Equal(address, []string{"not held"}) ||
+		!slices.Equal(replyText, []string{"held"}) {
+		t.Fatalf("after the late reply the notification shows the address %v and the reply text %v, not not held and held:\n%s",
+			address, replyText, output)
+	}
+
+	settledAgo(t, s, notification, 15*day)
+	poll(t, retentionWithin, 5*time.Second, func() (string, bool) {
+		output := shown(t, s, notification)
+		return output, slices.Equal(values(output, "reply text"), []string{"not held"})
+	}, func(output string) string {
+		return fmt.Sprintf("the reply text that the late reply recorded is still held:\n%s", output)
+	})
 }
 
 // A notification is deleted, with its notification deliveries and send attempts, only once the

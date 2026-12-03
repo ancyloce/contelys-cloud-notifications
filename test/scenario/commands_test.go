@@ -4,6 +4,7 @@ package scenario
 
 import (
 	"context"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -16,22 +17,33 @@ import (
 // commandWithin bounds one operator command, from the start of its container to its exit.
 const commandWithin = time.Minute
 
-// command runs the operator command name of the image with args, as an operator runs it on an
-// installation: a one-shot container of the same image, with the instance's configuration, against
-// the scenario's database (Notifications ADR 0002, "Test seams"). It returns the exit code and what
-// the command wrote.
+// configFlag is the flag -config of an operator command, which names the instance's configuration.
+var configFlag = []string{"-config", configDir + "/config.yaml"}
+
+// command runs the operator command name of the image with args and configFlag after them, as in
+// notifications show <notification id> -config <file>, so that every command line shows that the
+// flag may follow the arguments. It returns the exit code and what the command wrote.
 func command(t *testing.T, s settings, name string, args ...string) (int, string) {
+	t.Helper()
+	return commandLine(t, s, slices.Concat([]string{name}, args, configFlag)...)
+}
+
+// commandLine runs the operator command line of the image as it is given, as an operator runs it on
+// an installation: a one-shot container of the same image, with the instance's configuration,
+// against the scenario's database (Notifications ADR 0002, "Test seams"). It returns the exit code
+// and what the command wrote.
+func commandLine(t *testing.T, s settings, line ...string) (int, string) {
 	t.Helper()
 	ctx := context.Background()
 	c, err := testcontainers.Run(ctx, image,
 		network.WithNetwork(nil, env.network),
 		testcontainers.WithFiles(files(t, s)...),
-		testcontainers.WithCmd(append([]string{name, "-config", configDir + "/config.yaml"}, args...)...),
+		testcontainers.WithCmd(line...),
 		testcontainers.WithWaitStrategy(wait.ForExit().WithExitTimeout(commandWithin)),
 	)
 	testcontainers.CleanupContainer(t, c)
 	if err != nil {
-		t.Fatalf("notifications %s %v: %v\n%s", name, args, err, logsOf(c))
+		t.Fatalf("notifications %v: %v\n%s", line, err, logsOf(c))
 	}
 	state, err := c.State(ctx)
 	if err != nil {

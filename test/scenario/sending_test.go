@@ -56,6 +56,25 @@ func sent(t *testing.T, n *instance, edge *internalListener, i invited) (event, 
 	return issued, n.notificationOf(t, issued)
 }
 
+// rescuedUncertain publishes an InvitationIssued for the invited person, pauses its first send
+// attempt by withholding the final reply after the content, and stages the run's rescue: the run
+// older than the rescue time and its attempt older than the send deadline. Once the rescued job has
+// recorded the attempt uncertain, it returns the reply that the paused run still waits for, and the
+// notification delivery.
+func rescuedUncertain(t *testing.T, n *instance, s settings, i invited) (*withheld, string) {
+	t.Helper()
+	held := withholdUntilReleased(t)
+	env.smtpProxy.serveNext(t, smtpSession{withhold: held})
+	issued := i.issued()
+	publish(t, issued)
+	notificationDelivery := n.notificationDeliveryOf(t, issued)
+	held.waitReceived(t)
+	outliveSendDeadline(t, s, notificationDelivery)
+	outliveRescueTime(t, s, notificationDelivery)
+	holdsAttempt(t, n.recorded(t, notificationDelivery, 1), "UNCERTAIN", "", 0, "UNCERTAIN")
+	return held, notificationDelivery
+}
+
 // sentAfter sends an email to another invitation of the organization and waits until the instance
 // recorded it, so that every send job that the instance had due before has run.
 func sentAfter(t *testing.T, n *instance, edge *internalListener, organization string) {
@@ -185,16 +204,7 @@ func TestALateReplySettlesAnUncertainSend(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			s := defaults(t).set("send.attempts", 3).set("smtp.timeouts.content", "3m")
 			n, _, invitation := sendingScenario(t, s)
-			held := withholdUntilReleased(t)
-			env.smtpProxy.serveNext(t, smtpSession{withhold: held})
-			issued := invitation.issued()
-			publish(t, issued)
-			notificationDelivery := n.notificationDeliveryOf(t, issued)
-			held.waitReceived(t)
-
-			outliveSendDeadline(t, s, notificationDelivery)
-			outliveRescueTime(t, s, notificationDelivery)
-			holdsAttempt(t, n.recorded(t, notificationDelivery, 1), "UNCERTAIN", "", 0, "UNCERTAIN")
+			held, notificationDelivery := rescuedUncertain(t, n, s, invitation)
 			held.releaseWith(c.reply)
 			late := n.waitLogged(t, "a send attempt was recorded", "notification_delivery", notificationDelivery, "attempt", "1", "outcome", c.outcome)
 			holdsAttempt(t, late, c.outcome, "end-of-data", c.code, c.state)

@@ -4,12 +4,10 @@ package scenario
 
 import (
 	"context"
-	"fmt"
 	"io"
 	"slices"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -112,12 +110,7 @@ func TestARestoreBeforeASendAttemptSendsNothingAgain(t *testing.T) {
 	laterEvent := later.issued()
 	laterRecord := publish(t, laterEvent)[0]
 	n.recorded(t, n.notificationDeliveryOf(t, laterEvent), 1)
-	poll(t, observeFor, 200*time.Millisecond, func() (int64, bool) {
-		committed := committedOffset(t, laterRecord)
-		return committed, committed > laterRecord.Offset
-	}, func(committed int64) string {
-		return fmt.Sprintf("the offset after the later invitation was never committed: %d", committed)
-	})
+	waitCommittedPast(t, laterRecord, "the later invitation")
 	for _, i := range []invited{accepted, sending, ready, later} {
 		waitMessagesTo(t, i.address, 1)
 	}
@@ -135,12 +128,7 @@ func TestARestoreBeforeASendAttemptSendsNothingAgain(t *testing.T) {
 	next := startBehind(t, s.set("send.paused", true), edge)
 	republishedRecord := publish(t, laterEvent)[0]
 	republished := next.notificationDeliveryOf(t, laterEvent)
-	poll(t, observeFor, 200*time.Millisecond, func() (int64, bool) {
-		committed := committedOffset(t, republishedRecord)
-		return committed, committed > republishedRecord.Offset
-	}, func(committed int64) string {
-		return fmt.Sprintf("the offset after the republished invitation was never committed: %d", committed)
-	})
+	waitCommittedPast(t, republishedRecord, "the republished invitation")
 
 	code, output := command(t, s, "recover", "-operator", operator, "-reason", reason)
 	if code != 0 {
