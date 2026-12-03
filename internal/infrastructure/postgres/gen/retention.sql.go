@@ -54,11 +54,13 @@ const deleteExpiredReplyTexts = `-- name: DeleteExpiredReplyTexts :exec
 UPDATE send_attempt a SET reply_text = NULL
 FROM notification_delivery d
 WHERE a.notification_delivery_id = d.id AND a.reply_text IS NOT NULL
-  AND d.address IS NOT NULL AND d.final_at <= $1::timestamptz
+  AND d.final_at <= $1::timestamptz
 `
 
-// Deletes the reply texts of the send attempts of each notification delivery whose address the next
-// query deletes, since a mail server may repeat the address in them.
+// Deletes the reply texts of the send attempts of each notification delivery that reached its final
+// state before the time that the retention of personal data gives, since a mail server may repeat
+// the address in them. A notification delivery whose address is gone already can still hold one: a
+// late reply that settles an uncertain send records its text after its address was deleted.
 func (q *Queries) DeleteExpiredReplyTexts(ctx context.Context, personalDataBefore time.Time) error {
 	_, err := q.db.Exec(ctx, deleteExpiredReplyTexts, personalDataBefore)
 	return err

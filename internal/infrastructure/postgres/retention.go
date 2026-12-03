@@ -13,9 +13,9 @@ import (
 
 var _ retention.Store = (*Ledger)(nil)
 
-// Delete deletes the personal data that the retention of personal data lets go, the reply texts
-// with the addresses, and then the notifications that both retentions let go, in one transaction,
-// in that order: a notification is deleted only once its personal data is.
+// Delete deletes the personal data that the retention of personal data lets go, reply texts and
+// addresses and then variables, and then the notifications that both retentions let go, in one
+// transaction, in that order: a notification is deleted only once its personal data is.
 func (l *Ledger) Delete(ctx context.Context, personalDataBefore, identitiesBefore time.Time) (retention.Deleted, error) {
 	var deleted retention.Deleted
 	err := pgx.BeginFunc(ctx, l.pool, func(tx pgx.Tx) error {

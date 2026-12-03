@@ -61,7 +61,10 @@ func (l *Ledger) NotificationsOf(ctx context.Context, recipient string) ([]suppo
 		}
 		return nil
 	})
-	return listed, notFound(err)
+	if err != nil {
+		return nil, fmt.Errorf("postgres: %w", err)
+	}
+	return listed, nil
 }
 
 // readNotification reads the notification with the identifier in the transaction of queries.
