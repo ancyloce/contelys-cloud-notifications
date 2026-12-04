@@ -4,6 +4,7 @@ package kafka
 
 import (
 	"context"
+	"crypto/tls"
 	"fmt"
 
 	"github.com/twmb/franz-go/pkg/kgo"
@@ -14,9 +15,14 @@ type Brokers struct {
 	client *kgo.Client
 }
 
-// Open returns the brokers at addresses. It connects only when asked.
-func Open(addresses []string) (*Brokers, error) {
-	client, err := kgo.NewClient(kgo.SeedBrokers(addresses...))
+// Open returns the brokers at addresses, reached over TLS with config when it is not nil. It
+// connects only when asked.
+func Open(addresses []string, config *tls.Config) (*Brokers, error) {
+	options := []kgo.Opt{kgo.SeedBrokers(addresses...)}
+	if config != nil {
+		options = append(options, kgo.DialTLSConfig(config))
+	}
+	client, err := kgo.NewClient(options...)
 	if err != nil {
 		return nil, fmt.Errorf("kafka: %w", err)
 	}

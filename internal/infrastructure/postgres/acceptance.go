@@ -39,10 +39,11 @@ func NewRecorder(jobs Jobs) Recorder {
 
 // Record is the effect of an accepted notification, which the inbox commits with the event's
 // inbox marker: the notification with its frozen inputs, its notification deliveries, and a send
-// job for each one that is Ready. A notification that exists already for the producer and the event
-// identifier, which a concurrent consumer committed first, makes the event a repeat, and nothing
-// of it is inserted.
-func (r Recorder) Record(n notifications.Notification) inbox.Effect {
+// job for each one that is Ready. The inbox calls committed once they have committed. A
+// notification that exists already for the producer and the event identifier, which a concurrent
+// consumer committed first, makes the event a repeat: nothing of it is inserted, and committed is
+// not called.
+func (r Recorder) Record(n notifications.Notification, committed func(context.Context)) inbox.Effect {
 	return func(ctx context.Context, tx pgx.Tx) error {
 		queries := gen.New(tx)
 		var variables []byte
@@ -78,6 +79,7 @@ func (r Recorder) Record(n notifications.Notification) inbox.Effect {
 				return fmt.Errorf("postgres: the send job: %w", err)
 			}
 		}
+		inbox.AfterCommit(ctx, committed)
 		return nil
 	}
 }

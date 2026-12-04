@@ -35,6 +35,12 @@ func Transport(authorityFile string) (http.RoundTripper, error) {
 		return nil, err
 	}
 	base := http.DefaultTransport.(*http.Transport).Clone()
-	base.TLSClientConfig = &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS12}
+	base.TLSClientConfig = TLSConfig(roots)
 	return telemetry.Transport(base), nil
+}
+
+// TLSConfig is the TLS of a connection that verifies its server against roots, the installation's
+// certificate authority (ADR 0039), for the name in the server's address.
+func TLSConfig(roots *x509.CertPool) *tls.Config {
+	return &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS12}
 }
