@@ -42,21 +42,24 @@ var seams = []string{
 }
 
 // testTools are the modules of the libraries that only the tests use ("Libraries" of Notifications
-// ADR 0002): testcontainers-go, and the Docker client that it and the scenarios use.
+// ADR 0002): testcontainers-go, the Docker client that it and the scenarios use, and the Protobuf
+// compiler that the contract tests read the producers' schemas with.
 var testTools = []string{
 	"github.com/testcontainers/testcontainers-go",
 	"github.com/moby/moby/client",
+	"github.com/bufbuild/protocompile",
 }
 
 // ownImage is Notifications' own image, which the target image builds, so it carries no digest.
 const ownImage = "contelys/notifications"
 
 // images are the repositories of the other images that a scenario may start: PostgreSQL, Kafka and
-// Mailpit at the test baseline.
+// Mailpit at the test baseline, and the Prometheus whose promtool tests the alert rules.
 var images = []string{
 	"postgres",
 	"apache/kafka",
 	"axllent/mailpit",
+	"prom/prometheus",
 }
 
 // root is the module's directory, as seen from this package.
