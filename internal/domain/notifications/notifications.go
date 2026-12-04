@@ -31,6 +31,9 @@ const (
 	Expired State = "EXPIRED"
 )
 
+// States are the states of a notification delivery, in the order above.
+var States = []State{Ready, Sending, Accepted, Refused, Uncertain, Suppressed, Expired}
+
 // Restore is what notifications recover records after a point-in-time restore: every notification
 // delivery in one of the states From takes the state To, and its open send attempt the outcome.
 type Restore struct {
