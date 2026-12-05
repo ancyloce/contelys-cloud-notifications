@@ -5,8 +5,10 @@
 // lists. A test tool, which Notifications does not ship, stays out of the binary. A scenario starts
 // no container but Notifications' own and the images that images lists, each pinned by digest,
 // because the neighbours are fakes in the test process. No test reads a file outside the project,
-// which scenario-test may not (the table under "Nx" of the layout standard). The tables change
-// together with the record.
+// which scenario-test may not (the table under "Nx" of the layout standard). A scenario calls
+// admin, which writes Notifications' database as its owner, only in the staging file and in the
+// readiness scenario, which sets up a role (Notifications ADR 0003). The tables change together
+// with the record.
 package seams
 
 import (
@@ -62,6 +64,18 @@ var images = []string{
 	"prom/prometheus",
 }
 
+// staging is the file that holds every statement with which a scenario stages a condition in
+// Notifications' database, and ownerWrite the function that runs a statement there as the
+// database's owner (Notifications ADR 0003).
+const (
+	staging    = "test/scenario/staging_test.go"
+	ownerWrite = "admin"
+)
+
+// ownerSetup are the other files that may call ownerWrite, for what stages no condition: the
+// readiness scenario creates the role that an instance connects as, and grants it the schema.
+var ownerSetup = []string{"test/scenario/readiness_test.go"}
+
 // root is the module's directory, as seen from this package.
 const root = "../.."
 
@@ -99,6 +113,11 @@ func TestScenariosStartOnlyTheRecordedImages(t *testing.T) {
 	if len(references) == 0 {
 		t.Error("the check found no image that a test starts")
 	}
+	// A run may tag the own image, so the check follows its starts through tagged, or a start of
+	// another repository would pass unseen.
+	if !slices.ContainsFunc(references, func(r reference) bool { return r.image == ownImage }) {
+		t.Errorf("the check found no start of the image %s", ownImage)
+	}
 	for _, reference := range references {
 		if err := imageRefusal(reference.image); err != nil {
 			t.Errorf("%s: %s: %v", reference.at, reference.image, err)
@@ -123,6 +142,32 @@ func TestTestsReadNothingOutsideTheProject(t *testing.T) {
 			}
 			return true
 		})
+	}
+}
+
+func TestAdminIsCalledOnlyInTheStagingFileAndTheReadinessScenario(t *testing.T) {
+	files := token.NewFileSet()
+	found := 0
+	for _, file := range moduleFiles(t, "test/scenario", isGo) {
+		ast.Inspect(parse(t, files, file), func(node ast.Node) bool {
+			call, ok := node.(*ast.CallExpr)
+			if !ok {
+				return true
+			}
+			if name, ok := call.Fun.(*ast.Ident); !ok || name.Name != ownerWrite {
+				return true
+			}
+			found++
+			if !mayWriteAsOwner(file) {
+				t.Errorf("%s:%d: %s writes the database outside %s (Notifications ADR 0003)",
+					file, files.Position(call.Pos()).Line, ownerWrite, staging)
+			}
+			return true
+		})
+	}
+	// A check that finds no write would pass by checking nothing.
+	if found == 0 {
+		t.Errorf("the check found no call of %s", ownerWrite)
 	}
 }
 
@@ -190,6 +235,25 @@ func TestTheRulesRefuseWhatTheRecordForbids(t *testing.T) {
 			t.Errorf("leaves(%s, %s) = %t, want %t", c.dir, c.value, got, c.out)
 		}
 	}
+
+	for _, c := range []struct {
+		file    string
+		allowed bool
+	}{
+		{staging, true},
+		{ownerSetup[0], true},
+		{"test/scenario/telemetry_test.go", false},
+		{"test/scenario/identity/identity.go", false},
+	} {
+		if mayWriteAsOwner(c.file) != c.allowed {
+			t.Errorf("a call of %s in %s: allowed %t, want %t", ownerWrite, c.file, !c.allowed, c.allowed)
+		}
+	}
+}
+
+// mayWriteAsOwner reports whether a scenario in file may write the database as its owner.
+func mayWriteAsOwner(file string) bool {
+	return file == staging || slices.Contains(ownerSetup, file)
 }
 
 func atSeam(dir string) bool {
@@ -263,7 +327,7 @@ func imageReferences(t *testing.T) []reference {
 				value := spec.(*ast.ValueSpec)
 				for i, name := range value.Names {
 					if i < len(value.Values) {
-						if text, ok := stringLiteral(value.Values[i]); ok {
+						if text, ok := imageLiteral(value.Values[i]); ok {
 							values[path.Dir(file)+" "+name.Name] = text
 							values[f.Name.Name+"."+name.Name] = text
 						}
@@ -322,6 +386,18 @@ func resolve(expression ast.Expr, dir string, values map[string]string) (string,
 		}
 	}
 	return "", false
+}
+
+// imageLiteral is the string that expression writes, or, for a call of the scenarios' tagged, the
+// repository that its first argument writes: the tag that a run may set leaves the repository as
+// written.
+func imageLiteral(expression ast.Expr) (string, bool) {
+	if call, ok := expression.(*ast.CallExpr); ok {
+		if name, ok := call.Fun.(*ast.Ident); ok && name.Name == "tagged" && len(call.Args) == 2 {
+			return stringLiteral(call.Args[0])
+		}
+	}
+	return stringLiteral(expression)
 }
 
 func stringLiteral(expression ast.Expr) (string, bool) {

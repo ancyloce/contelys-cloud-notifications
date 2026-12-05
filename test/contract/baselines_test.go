@@ -99,7 +99,8 @@ func current(t *testing.T) baseline {
 	return baseline{name: "the contracts as they are in contracts/", openapi: os.DirFS(dir), dir: dir}
 }
 
-// release is the form of a version tag of the shared contracts.
+// release is the form of a released version: of a neighbour's version tag, and of the version of
+// the shared contracts that the neighbour's go.mod requires.
 var release = regexp.MustCompile(`^v[0-9]+\.[0-9]+\.[0-9]+$`)
 
 // previousRelease is the baseline of the contracts that the neighbour's previous released version

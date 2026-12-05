@@ -120,7 +120,8 @@ func TestARefusedCredentialHoldsTheEmailBackUntilItIsCorrected(t *testing.T) {
 	waitMessagesIn(t, server.container, invitation.address, 1)
 	accepted := n.waitLogged(t, "a send attempt was recorded", "notification_delivery", notificationDelivery, "outcome", "ACCEPTED")
 	holdsAttempt(t, accepted, "ACCEPTED", "end-of-data", 250, "ACCEPTED")
-	// Each attempt before the corrected password was refused at auth, and none ended the delivery.
+	// Each attempt before the corrected password was refused at auth, and none ended the notification
+	// delivery.
 	for _, attempt := range n.logged(t, "a send attempt was recorded", "notification_delivery", notificationDelivery) {
 		if attempt["outcome"] != "ACCEPTED" {
 			holdsAttempt(t, attempt, "REFUSED_TEMPORARILY", "auth", 535, "READY")

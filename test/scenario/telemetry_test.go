@@ -73,13 +73,12 @@ var invitationIssued = string(proto.MessageName(&organization.InvitationIssued{}
 // state, the age of the oldest Ready one and of the oldest uncertain send, the send attempts by
 // outcome and SMTP phase, the time from an event to its acceptance, the events skipped by type, the
 // lookups that could not be answered by neighbour, status and code, the consumer lag of the
-// subscription invitations, the time of each send job and the calls that no workload token could
-// be had for. Identity refuses the first token for Organization Access, and the lookup then fails
-// once, so the invitation is accepted on the third try, and an OrganizationCreated of the family
-// is skipped. The two
-// series of uncertain send attempts are reported from the start, at 0. Every series carries the
-// labels of the design's table and no others (spec, "Signals"), and every series that an alert
-// rule reads is one that the instance reports. The library reports a subscription's
+// subscription invitations, the time of each send job and the calls that no workload token could be
+// had for. Identity refuses the first token for Organization Access, and the lookup then fails
+// once, so the invitation is accepted on the third try, and an OrganizationCreated of the family is
+// skipped. The two series of uncertain send attempts are reported from the start, at 0. Every
+// series carries the labels of the design's table and no others (spec, "Signals"), and every series
+// that an alert rule reads is one that the instance reports. The library reports a subscription's
 // lag once it has read from each of its partitions, so the lag of the subscription principals,
 // which reads nothing here, is the restore scenario's.
 func TestNotificationsReportsItsSignals(t *testing.T) {
@@ -151,8 +150,8 @@ func TestTheAlertRulesFireOnTheSignalsOfAScenario(t *testing.T) {
 		acceptedAgo(t, s, n.notificationOf(t, issued), time.Hour)
 		age := n.waitSeries(t, oldestReady, func(v float64) bool { return v >= time.Hour.Seconds() })
 
-		firesOn(t, "NotificationsNotificationDeliveryWaitsTooLong", nil, "10m", []string{
-			instanceSeries(oldestReady, "") + " " + strconv.FormatFloat(age, 'f', 0, 64) + "+60x20",
+		firesOn(t, "NotificationsNotificationDeliveryWaitsTooLong", nil, "10m", []inputSeries{
+			instanceSeries(oldestReady, "", fmt.Sprintf("%.0f+60x20", age)),
 		})
 	})
 
@@ -171,8 +170,8 @@ func TestTheAlertRulesFireOnTheSignalsOfAScenario(t *testing.T) {
 		}
 		after := n.waitSeries(t, uncertain, func(v float64) bool { return v >= before+3 })
 
-		firesOn(t, "NotificationsUncertainSendsRise", nil, "80m", []string{
-			instanceSeries(sendAttempts, labels) + " " + fmt.Sprintf("%.0fx60 %.0fx30", before, after),
+		firesOn(t, "NotificationsUncertainSendsRise", nil, "80m", []inputSeries{
+			instanceSeries(sendAttempts, labels, fmt.Sprintf("%.0fx60 %.0fx30", before, after)),
 		})
 	})
 
@@ -185,9 +184,8 @@ func TestTheAlertRulesFireOnTheSignalsOfAScenario(t *testing.T) {
 		group := `messaging_consumer_group_name="` + invitationsGroup + `"`
 		lag := n.waitSeries(t, consumerLag+"{"+group+"}", func(v float64) bool { return v >= 2 })
 
-		firesOn(t, "NotificationsConsumerLags", map[string]string{"messaging_consumer_group_name": invitationsGroup}, "20m", []string{
-			instanceSeries(consumerLag, group+`,messaging_destination_name="organization-access.organization"`) + " " +
-				strconv.FormatFloat(lag, 'f', 0, 64) + "x30",
+		firesOn(t, "NotificationsConsumerLags", map[string]string{"messaging_consumer_group_name": invitationsGroup}, "20m", []inputSeries{
+			instanceSeries(consumerLag, group+`,messaging_destination_name="organization-access.organization"`, fmt.Sprintf("%.0fx30", lag)),
 		})
 	})
 }
@@ -511,22 +509,28 @@ func alertSeries(t *testing.T) []string {
 	return names
 }
 
-// instanceSeries is the series name with labels and the label that Prometheus adds of the instance
-// it scraped, as promtool reads an input series.
-func instanceSeries(name, labels string) string {
+// inputSeries is one series of a promtool test's input_series: the series name with its labels, and
+// its values in promtool's expanding notation, such as "0+60x20".
+type inputSeries struct {
+	Series string `yaml:"series"`
+	Values string `yaml:"values"`
+}
+
+// instanceSeries is the input series of the series name with labels and the label that Prometheus
+// adds of the instance it scraped, with the values.
+func instanceSeries(name, labels, values string) inputSeries {
 	if labels != "" {
 		labels += ","
 	}
-	return "'" + name + "{" + labels + `instance="notifications-1"}'`
+	return inputSeries{Series: name + "{" + labels + `instance="notifications-1"}`, Values: values}
 }
 
 // labelOfTemplate is a label's value in an annotation's template.
 var labelOfTemplate = regexp.MustCompile(`\{\{\s*\$labels\.([A-Za-z_][A-Za-z0-9_]*)\s*\}\}`)
 
-// firesOn runs promtool on the alert rule over the input series, each one line of a test's
-// input_series as "'name{labels}' values", and fails the scenario unless the rule fires at evalTime
-// with the labels and with its annotations.
-func firesOn(t *testing.T, alert string, labels map[string]string, evalTime string, input []string) {
+// firesOn runs promtool on the alert rule over the input series, and fails the scenario unless the
+// rule fires at evalTime with the labels and with its annotations.
+func firesOn(t *testing.T, alert string, labels map[string]string, evalTime string, input []inputSeries) {
 	t.Helper()
 	var annotations map[string]string
 	for _, r := range rules(t) {
@@ -543,17 +547,12 @@ func firesOn(t *testing.T, alert string, labels map[string]string, evalTime stri
 			return labels[labelOfTemplate.FindStringSubmatch(field)[1]]
 		})
 	}
-	var series []map[string]string
-	for _, line := range input {
-		name, values, _ := strings.Cut(strings.TrimPrefix(line, "'"), "' ")
-		series = append(series, map[string]string{"series": name, "values": values})
-	}
 	test := map[string]any{
 		"rule_files":          []string{alertRules},
 		"evaluation_interval": "1m",
 		"tests": []map[string]any{{
 			"interval":     "1m",
-			"input_series": series,
+			"input_series": input,
 			"alert_rule_test": []map[string]any{{
 				"eval_time": evalTime,
 				"alertname": alert,
