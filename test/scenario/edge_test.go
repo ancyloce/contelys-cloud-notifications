@@ -3,7 +3,9 @@
 package scenario
 
 import (
+	"bytes"
 	"crypto/tls"
+	"encoding/json"
 	"net"
 	"net/http"
 	"strconv"
@@ -46,13 +48,61 @@ func startInternalListener(t *testing.T) *internalListener {
 	mux.Handle("/identity/", http.StripPrefix("/identity", l.identity.Handler()))
 	mux.Handle("/organization-access/", http.StripPrefix("/organization-access", l.organizationAccess.Handler()))
 	l.server = &http.Server{
-		Handler:           mux,
+		Handler:           observed(mux),
 		TLSConfig:         &tls.Config{Certificates: []tls.Certificate{certificate.Pair}},
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 	go l.server.ServeTLS(listener, "", "")
 	t.Cleanup(l.stop)
 	return l
+}
+
+// observed serves next and learns what each answer gives Notifications that the run's sample may
+// not hold (N14): an address, an organization's name, which becomes a variable, and a token.
+func observed(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		answer := &recordedAnswer{ResponseWriter: w}
+		next.ServeHTTP(answer, r)
+		var body any
+		if json.Unmarshal(answer.body.Bytes(), &body) == nil {
+			learnAnswer(body)
+		}
+	})
+}
+
+// recordedAnswer keeps the body of an answer that it writes.
+type recordedAnswer struct {
+	http.ResponseWriter
+	body bytes.Buffer
+}
+
+func (a *recordedAnswer) Write(p []byte) (int, error) {
+	a.body.Write(p)
+	return a.ResponseWriter.Write(p)
+}
+
+// learnAnswer learns the members of an answer's JSON body that are personal data or a credential.
+func learnAnswer(value any) {
+	switch value := value.(type) {
+	case []any:
+		for _, element := range value {
+			learnAnswer(element)
+		}
+	case map[string]any:
+		for key, member := range value {
+			text, isText := member.(string)
+			switch {
+			case key == "address" && isText:
+				learn("address", text)
+			case key == "organizationName" && isText:
+				learn("variable", text)
+			case key == "token" && isText:
+				learn("token", text)
+			default:
+				learnAnswer(member)
+			}
+		}
+	}
 }
 
 // url is where the container reaches the listener.

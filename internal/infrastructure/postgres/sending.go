@@ -105,7 +105,7 @@ func (l *Ledger) Record(ctx context.Context, notificationDelivery string, attemp
 			return nil
 		}
 		err = queries.CloseAttempt(ctx, gen.CloseAttemptParams{
-			EndedAt: &at, SmtpPhase: optional(s.Phase), ReplyCode: optionalCode(s.ReplyCode), ReplyText: optional(s.ReplyText),
+			EndedAt: &at, SmtpPhase: optional(string(s.Phase)), ReplyCode: optionalCode(s.ReplyCode), ReplyText: optional(s.ReplyText),
 			Outcome: optional(string(s.Outcome)), MessageID: optional(s.MessageID), NotificationDelivery: notificationDelivery, Attempt: int32(attempt),
 		})
 		if err != nil {

@@ -55,11 +55,11 @@ type NotificationDelivery struct {
 type SendAttempt struct {
 	Number    int
 	StartedAt time.Time
-	// EndedAt is zero, and Outcome empty, while the attempt is in progress. Phase is empty when no
+	// EndedAt is zero, and Outcome empty, while the attempt is in progress. Phase is NoPhase when no
 	// run recorded the phase that the attempt reached, and ReplyCode zero when no reply decided it.
 	EndedAt       time.Time
 	Outcome       notifications.Outcome
-	Phase         string
+	Phase         notifications.Phase
 	ReplyCode     int
 	MessageID     string
 	ReplyTextHeld bool

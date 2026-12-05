@@ -101,6 +101,16 @@ type Settings struct {
 	LinksBase string
 }
 
+// Signals count what the runs do, for Notifications' signals (design, section 10). Their labels
+// are the template, the reason, the outcome and the SMTP phase, never a recipient or an address.
+type Signals struct {
+	// RenderRefused counts a refused render by its template and reason.
+	RenderRefused func(ctx context.Context, template string, reason templates.RefusalReason)
+	// AttemptRecorded counts a send attempt whose outcome a run recorded, by the outcome and the
+	// SMTP phase that it reached, notifications.NoPhase for an attempt that a stopped run left.
+	AttemptRecorded func(ctx context.Context, outcome notifications.Outcome, phase notifications.Phase)
+}
+
 // Service sends notification deliveries.
 type Service struct {
 	store       Store
@@ -109,18 +119,17 @@ type Service struct {
 	templates   *templates.Catalogue
 	settings    func() Settings
 	logger      *slog.Logger
-	// refused counts a refused render by its template and reason.
-	refused func(ctx context.Context, template string, reason templates.RefusalReason)
-	now     func() time.Time
+	signals     Signals
+	now         func() time.Time
 }
 
 // New returns the sending of the notification deliveries in store. mailer may be nil while
-// email.enabled is false. refused counts each refused render by its template and reason.
+// email.enabled is false.
 func New(store Store, invitations Invitations, mailer Mailer, catalogue *templates.Catalogue, settings func() Settings, logger *slog.Logger,
-	refused func(ctx context.Context, template string, reason templates.RefusalReason)) *Service {
+	signals Signals) *Service {
 	return &Service{
 		store: store, invitations: invitations, mailer: mailer, templates: catalogue, settings: settings,
-		logger: logger, refused: refused, now: time.Now,
+		logger: logger, signals: signals, now: time.Now,
 	}
 }
 
@@ -166,7 +175,7 @@ func (s *Service) Send(ctx context.Context, notificationDelivery string) (time.D
 	if reason := templates.Reason(err); reason != "" {
 		// The same image refuses the same render every time, so the notification delivery is not
 		// claimed and waits, Ready, until its expiry, when the run records it Expired.
-		s.refused(ctx, p.Template.Key, reason)
+		s.signals.RenderRefused(ctx, p.Template.Key, reason)
 		s.logger.WarnContext(ctx, "a render was refused", "notification_delivery", d.ID, "template", p.Template.Key,
 			"template_version", p.Template.Version, "reason", string(reason))
 		return d.ExpiresAt.Sub(now), nil
@@ -195,7 +204,7 @@ func (s *Service) rescue(ctx context.Context, d notifications.NotificationDelive
 	if !notifications.Abandoned(open.StartedAt, now, settings.SendDeadline) {
 		return nil
 	}
-	submission := notifications.Submission{Outcome: notifications.OutcomeUncertain, MessageID: open.MessageID}
+	submission := notifications.Submission{Outcome: notifications.OutcomeUncertain, Phase: notifications.NoPhase, MessageID: open.MessageID}
 	state, wait := notifications.After(submission.Outcome, open.Number, settings.Backoff)
 	_, err := s.record(ctx, d.ID, open.Number, submission, state, wait)
 	return err
@@ -242,8 +251,9 @@ func (s *Service) record(ctx context.Context, notificationDelivery string, attem
 				wait = 0
 			}
 			if stored != "" {
+				s.signals.AttemptRecorded(ctx, submission.Outcome, submission.Phase)
 				s.logger.InfoContext(ctx, "a send attempt was recorded", "notification_delivery", notificationDelivery,
-					"attempt", attempt, "outcome", string(submission.Outcome), "smtp_phase", submission.Phase,
+					"attempt", attempt, "outcome", string(submission.Outcome), "smtp_phase", string(submission.Phase),
 					"reply_code", submission.ReplyCode, "message_id", submission.MessageID, "state", string(stored),
 					"wait", wait.String())
 			}

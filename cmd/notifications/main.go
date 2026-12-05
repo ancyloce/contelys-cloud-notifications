@@ -7,6 +7,8 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"flag"
 	"fmt"
@@ -124,10 +126,17 @@ func serve(ctx context.Context, args []string, out io.Writer) int {
 		return 2
 	}
 
-	// No exporter yet: the spans are dropped until the service sends them to the OpenTelemetry
-	// Collector (issue 11 of the phase 1 platform). The logs still carry the trace context.
-	logger, shutdown := telemetry.Setup(slug, nil, out)
-	defer func() { _ = shutdown(context.WithoutCancel(ctx)) }()
+	// Every log line and span is redacted before it leaves (design, section 10). The spans are
+	// dropped until the configuration names the OpenTelemetry Collector.
+	spans := &redactedSpans{}
+	logger, shutdown := telemetry.Setup(slug, spans, out)
+	logger = slog.New(redacting{logger.Handler()})
+	defer func() {
+		// The last spans leave within one export's time, also when the Collector does not answer.
+		flushing, cancel := context.WithTimeout(context.WithoutCancel(ctx), exportTimeout)
+		defer cancel()
+		_ = shutdown(flushing)
+	}()
 
 	store, err := config.Open(path, config.Options[settings]{Validate: validate, Live: live})
 	if err != nil {
@@ -142,6 +151,31 @@ func serve(ctx context.Context, args []string, out io.Writer) int {
 		logger.Error("a changed configuration was refused", "error", err)
 	})
 	s := store.Current().Values
+	// The installation's certificate authority verifies every server that an instance reaches over
+	// TLS: the Collector, Kafka and Edge's internal listener (ADR 0039).
+	authority, err := clients.Authority(s.TLS.Authority)
+	if err != nil {
+		logger.Error("the installation's certificate authority cannot be read", "error", err)
+		return 1
+	}
+	setup, err := setUpNeighbours(s, authority)
+	if err != nil {
+		logger.Error("a neighbour cannot be configured", "error", err)
+		return 1
+	}
+	if s.Telemetry.CollectorURL != "" {
+		exporter, err := collector(ctx, s.Telemetry.CollectorURL, authority)
+		if err != nil {
+			logger.Error("the spans cannot be sent", "error", err)
+			return 1
+		}
+		spans.sendTo(exporter)
+	}
+	signals, err := newSignals(logger)
+	if err != nil {
+		logger.Error("the signals cannot be set up", "error", err)
+		return 1
+	}
 
 	pool, err := postgres.Open(ctx, s.Database.URL, s.Database.PasswordFile)
 	if err != nil {
@@ -154,6 +188,10 @@ func serve(ctx context.Context, args []string, out io.Writer) int {
 		logger.Error("the migrations cannot be read", "error", err)
 		return 1
 	}
+	if err := signals.observe(ledger); err != nil {
+		logger.Error("the signals cannot be set up", "error", err)
+		return 1
+	}
 	// The templates are embedded, so only a defective image fails to load them; it then never
 	// reports ready and neither consumes nor sends.
 	catalogue, templatesErr := templates.Load()
@@ -162,7 +200,7 @@ func serve(ctx context.Context, args []string, out io.Writer) int {
 	}
 	var consumerAndJobs *consumerAndJobs
 	if templatesErr == nil {
-		if consumerAndJobs, err = newConsumerAndJobs(logger, store, pool, ledger, catalogue); err != nil {
+		if consumerAndJobs, err = newConsumerAndJobs(logger, store, pool, ledger, catalogue, signals, setup); err != nil {
 			logger.Error("the consumer and the send jobs cannot be configured", "error", err)
 			return 1
 		}
@@ -173,16 +211,18 @@ func serve(ctx context.Context, args []string, out io.Writer) int {
 		{Name: "migrations", Required: true, Run: ledger.Migrated},
 		{Name: "templates", Required: true, Run: func(context.Context) error { return templatesErr }},
 	}
-	signals, err := neighbourSignals(ctx, logger, s)
+	neighbours, err := neighbourSignals(ctx, logger, setup, s)
 	if err != nil {
 		logger.Error("a neighbour cannot be configured", "error", err)
 		return 1
 	}
-	checks = append(checks, signals...)
-	handler := health.Handler(func() (string, string) {
+	checks = append(checks, neighbours...)
+	handler := http.NewServeMux()
+	handler.Handle(metricsPath, signals.scrape)
+	handler.Handle("/", health.Handler(func() (string, string) {
 		snapshot := store.Current()
 		return snapshot.Revision, snapshot.Digest
-	}, checks...)
+	}, checks...))
 
 	// The consumer and the send jobs start once the ledger's, the inbox's and River's migrations
 	// have applied, and stop before serve returns.
@@ -203,19 +243,44 @@ func serve(ctx context.Context, args []string, out io.Writer) int {
 	return code
 }
 
-// neighbourSignals are the readiness signals of Kafka, Identity and the mail server, which never
-// take the instance out of routing, and the warning of plain SMTP.
-func neighbourSignals(ctx context.Context, logger *slog.Logger, s settings) ([]health.Check, error) {
-	brokers, err := kafka.Open(s.Kafka.Brokers)
+// neighbourSetup is how an instance reaches its neighbours, read from the configuration once at
+// start. It opens no connection: each client that it serves opens its own.
+type neighbourSetup struct {
+	// brokersTLS is the TLS of the connections to Kafka, nil without kafka.tls.
+	brokersTLS *tls.Config
+	// edgeTransport reaches Edge's internal listener, through which the neighbours answer.
+	edgeTransport http.RoundTripper
+	// mailServer is the configured mail server, nil while email.enabled is false.
+	mailServer *mail.Server
+}
+
+// setUpNeighbours returns how the instance reaches its neighbours under s. The installation's
+// certificate authority verifies each broker and Edge's internal listener (ADR 0039).
+func setUpNeighbours(s settings, authority *x509.CertPool) (neighbourSetup, error) {
+	setup := neighbourSetup{edgeTransport: clients.Transport(authority)}
+	if s.Kafka.TLS {
+		setup.brokersTLS = clients.TLSConfig(authority)
+	}
+	if s.emailEnabled() {
+		server, err := mailServer(s)
+		if err != nil {
+			return neighbourSetup{}, err
+		}
+		setup.mailServer = &server
+	}
+	return setup, nil
+}
+
+// neighbourSignals are the readiness signals of Kafka, of Identity, reached through Edge's internal
+// listener, and of the mail server, which never take the instance out of routing, and the warning
+// of plain SMTP.
+func neighbourSignals(ctx context.Context, logger *slog.Logger, setup neighbourSetup, s settings) ([]health.Check, error) {
+	brokers, err := kafka.Open(s.Kafka.Brokers, setup.brokersTLS)
 	if err != nil {
 		return nil, err
 	}
 	context.AfterFunc(ctx, brokers.Close)
-	transport, err := clients.Transport(s.TLS.Authority)
-	if err != nil {
-		return nil, err
-	}
-	identityClient, err := identity.New(s.Internal.URL, transport)
+	identityClient, err := identity.New(s.Internal.URL, setup.edgeTransport)
 	if err != nil {
 		return nil, err
 	}
@@ -223,12 +288,9 @@ func neighbourSignals(ctx context.Context, logger *slog.Logger, s settings) ([]h
 		{Name: "kafka", Run: watch(ctx, brokers.Reachable)},
 		{Name: "identity", Run: watch(ctx, identityClient.Reachable)},
 	}
-	if !s.emailEnabled() {
+	server := setup.mailServer
+	if server == nil {
 		return checks, nil
-	}
-	server, err := mailServer(s)
-	if err != nil {
-		return nil, err
 	}
 	checks = append(checks,
 		health.Check{Name: "mail", Run: watch(ctx, server.Reachable)},
@@ -258,10 +320,19 @@ func mailServer(s settings) (mail.Server, error) {
 	if err != nil {
 		return mail.Server{}, err
 	}
-	return mail.Server{
+	server := mail.Server{
 		Host: s.SMTP.Host, Port: s.SMTP.Port, TLS: mode, Roots: roots, From: s.SMTP.From,
 		Connect: s.SMTP.Timeouts.Connect, Command: s.SMTP.Timeouts.Command, Content: s.SMTP.Timeouts.Content,
-	}, nil
+	}
+	// The password is read again for each connection; a file that cannot be read at start ends the
+	// start with its reason, rather than refusing every send attempt at auth without one.
+	if s.SMTP.Username != "" {
+		server.Account = &mail.Account{Username: s.SMTP.Username, PasswordFile: s.SMTP.PasswordFile}
+		if _, err := server.Account.Password(); err != nil {
+			return mail.Server{}, fmt.Errorf("smtp.password_file: %w", err)
+		}
+	}
+	return server, nil
 }
 
 // listen serves handler on the instance's TLS listener until ctx ends.

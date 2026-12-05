@@ -122,7 +122,9 @@ func TestAFailedAcceptanceLeavesNothingBehind(t *testing.T) {
 // receives both lookups and answers them together, so both consumers reach the commit together,
 // each with a notification delivery of its own. One commits, and the other finds the inbox marker
 // that the first committed, rolls back and treats the event as a repeat, so its notification
-// delivery never exists and is never sent. The copy on the third partition is a repeat too.
+// delivery never exists and is never sent. The copy on the third partition is a repeat too. Only
+// the consumer that committed reports the acceptance, after its commit (ticket T17, design,
+// section 03), so the race reports one acceptance and one send attempt.
 func TestTwoConsumersAcceptingOneEventGiveOneEmail(t *testing.T) {
 	s := defaults(t)
 	first, edge := startInvitationInstance(t, s)
@@ -134,7 +136,6 @@ func TestTwoConsumersAcceptingOneEventGiveOneEmail(t *testing.T) {
 
 	issued := invitation.issued()
 	publishToEachPartition(t, issued, 3)
-	raced := []string{first.notificationDeliveryOf(t, issued), second.notificationDeliveryOf(t, issued)}
 	waitMessagesTo(t, invitation.address, 1)
 	later := invitation.to()
 	edge.organizationAccess.Know(later.id, valid(later.address))
@@ -144,14 +145,19 @@ func TestTwoConsumersAcceptingOneEventGiveOneEmail(t *testing.T) {
 	if got := len(lookups(edge, invitation.id)); got != 3 {
 		t.Errorf("Organization Access received %d lookups of the event, not the two that raced and the check of the one notification delivery sent", got)
 	}
+	var accepted []logLine
+	for _, n := range []*instance{first, second} {
+		accepted = append(accepted, n.logged(t, "a notification was accepted", "event_id", issued.id)...)
+	}
+	if len(accepted) != 1 {
+		t.Fatalf("the two consumers reported %d acceptances of the event, not the one that committed: %v", len(accepted), accepted)
+	}
 	sent := 0
-	for _, notificationDelivery := range raced {
-		for _, n := range []*instance{first, second} {
-			sent += len(n.logged(t, "a send attempt was recorded", "notification_delivery", notificationDelivery))
-		}
+	for _, n := range []*instance{first, second} {
+		sent += len(n.logged(t, "a send attempt was recorded", "notification_delivery", fmt.Sprint(accepted[0]["notification_delivery"])))
 	}
 	if sent != 1 {
-		t.Errorf("%d of the two notification deliveries that raced were sent, not one", sent)
+		t.Errorf("the notification delivery that committed recorded %d send attempts, not one", sent)
 	}
 	if got := len(messagesTo(t, invitation.address)); got != 1 {
 		t.Errorf("the invited person received %d emails, not one", got)

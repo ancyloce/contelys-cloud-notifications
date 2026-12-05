@@ -1,0 +1,137 @@
+# The tests of Notifications' alert rules, which promtool runs: promtool test rules
+# notifications.rules.test.yaml. Each test gives a rule series on which it must fire and series on
+# which it must stay silent. The scenario suite runs them, runs each rule against series that an
+# instance reported in a scenario, and checks that an instance reports every series that a rule reads.
+rule_files:
+  - notifications.rules.yaml
+
+evaluation_interval: 1m
+
+tests:
+  # Notification deliveries that keep waiting: the oldest one's age grows by a minute every minute on
+  # both instances. The rule fires once the age has been above 30 minutes for 5 minutes.
+  - interval: 1m
+    input_series:
+      - series: 'notifications_deliveries_oldest_ready_age_seconds{instance="notifications-1"}'
+        values: '0+60x60'
+      - series: 'notifications_deliveries_oldest_ready_age_seconds{instance="notifications-2"}'
+        values: '0+60x60'
+    alert_rule_test:
+      - eval_time: 30m
+        alertname: NotificationsNotificationDeliveryWaitsTooLong
+        exp_alerts: []
+      - eval_time: 40m
+        alertname: NotificationsNotificationDeliveryWaitsTooLong
+        exp_alerts:
+          - exp_annotations:
+              summary: A notification delivery has waited more than 30 minutes to be sent.
+              description: >-
+                Recipients wait for their email. Check the readiness signals mail, identity and kafka, the
+                warnings "a lookup could not be answered" and "a render was refused" in Notifications' log,
+                the send attempts by outcome and SMTP phase, and whether send.paused is set. Nothing is
+                taken off the queue to clear it.
+
+  # Notification deliveries that are sent: the age returns to 0 within 20 minutes, and the rule stays
+  # silent.
+  - interval: 1m
+    input_series:
+      - series: 'notifications_deliveries_oldest_ready_age_seconds{instance="notifications-1"}'
+        values: '0+60x20 0x40'
+    alert_rule_test:
+      - eval_time: 50m
+        alertname: NotificationsNotificationDeliveryWaitsTooLong
+        exp_alerts: []
+
+  # Three sends become uncertain at the 60th minute: two whose final reply never came on one
+  # instance, and one that a stopped run left, which the other instance rescued. The rule fires
+  # within the hour after, and is silent again once the hour has passed.
+  - interval: 1m
+    input_series:
+      - series: 'notifications_send_attempts_total{outcome="UNCERTAIN",smtp_phase="end-of-data",instance="notifications-1"}'
+        values: '0x60 2x90'
+      - series: 'notifications_send_attempts_total{outcome="UNCERTAIN",smtp_phase="none",instance="notifications-2"}'
+        values: '0x60 1x90'
+      - series: 'notifications_send_attempts_total{outcome="ACCEPTED",smtp_phase="end-of-data",instance="notifications-2"}'
+        values: '0+1x150'
+    alert_rule_test:
+      - eval_time: 50m
+        alertname: NotificationsUncertainSendsRise
+        exp_alerts: []
+      - eval_time: 90m
+        alertname: NotificationsUncertainSendsRise
+        exp_alerts:
+          - exp_annotations:
+              summary: At least 3 sends became uncertain within an hour.
+              description: >-
+                Connections to the mail server drop after the content, or instances stop during their send
+                attempts. Set send.paused, which keeps every send attempt, and find the cause in the send
+                attempts by SMTP phase and in notifications show. Nobody clears the queue or resends in
+                bulk.
+      - eval_time: 140m
+        alertname: NotificationsUncertainSendsRise
+        exp_alerts: []
+
+  # Two sends become uncertain within an hour, fewer than the threshold, and the rule stays silent.
+  - interval: 1m
+    input_series:
+      - series: 'notifications_send_attempts_total{outcome="UNCERTAIN",smtp_phase="end-of-data",instance="notifications-1"}'
+        values: '0x60 1x10 2x80'
+    alert_rule_test:
+      - eval_time: 100m
+        alertname: NotificationsUncertainSendsRise
+        exp_alerts: []
+
+  # Two sends become uncertain, the instance restarts and reports its count from 0 again, and a third
+  # send becomes uncertain within the same hour: the rule counts all three.
+  - interval: 1m
+    input_series:
+      - series: 'notifications_send_attempts_total{outcome="UNCERTAIN",smtp_phase="end-of-data",instance="notifications-1"}'
+        values: '0x30 2x9 0x4 1x30'
+    alert_rule_test:
+      - eval_time: 70m
+        alertname: NotificationsUncertainSendsRise
+        exp_alerts:
+          - exp_annotations:
+              summary: At least 3 sends became uncertain within an hour.
+              description: >-
+                Connections to the mail server drop after the content, or instances stop during their send
+                attempts. Set send.paused, which keeps every send attempt, and find the cause in the send
+                attempts by SMTP phase and in notifications show. Nobody clears the queue or resends in
+                bulk.
+
+  # A record of the subscription invitations waits on one instance, while the other instance's
+  # partitions are consumed. Another deployable's subscription lags too, which is no concern of
+  # Notifications' rule. The rule fires once the lag has stayed for 15 minutes.
+  - interval: 1m
+    input_series:
+      - series: 'inbox_lag{messaging_consumer_group_name="notifications.invitations",instance="notifications-1"}'
+        values: '0x40'
+      - series: 'inbox_lag{messaging_consumer_group_name="notifications.invitations",instance="notifications-2"}'
+        values: '0x5 2x35'
+      - series: 'inbox_lag{messaging_consumer_group_name="projects.members",instance="projects-1"}'
+        values: '5x40'
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: NotificationsConsumerLags
+        exp_alerts: []
+      - eval_time: 25m
+        alertname: NotificationsConsumerLags
+        exp_alerts:
+          - exp_labels:
+              messaging_consumer_group_name: notifications.invitations
+            exp_annotations:
+              summary: "Events of the subscription notifications.invitations have waited unconsumed for 15 minutes."
+              description: >-
+                The emails of those events are not accepted yet, and erasures wait. Check the lookups that
+                could not be answered by neighbour, status and code, the warning "a record waits to be
+                handed over again" in Notifications' log, and the readiness signals kafka and identity.
+
+  # A lag that the consumer works off within minutes, and the rule stays silent.
+  - interval: 1m
+    input_series:
+      - series: 'inbox_lag{messaging_consumer_group_name="notifications.principals",instance="notifications-1"}'
+        values: '4 3 1 0x37'
+    alert_rule_test:
+      - eval_time: 30m
+        alertname: NotificationsConsumerLags
+        exp_alerts: []

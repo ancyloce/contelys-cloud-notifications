@@ -16,6 +16,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -32,7 +33,7 @@ import (
 const (
 	postgresImage = "postgres:18-alpine@sha256:0115267ab5a509022df9319c77be365cef335adb71556c75f60f5360ee247e71"
 	kafkaImage    = "apache/kafka:4.4.0@sha256:833b867a9585a141da455dc2b57431c65cbccb27f11c91f694444cca9f777e0f"
-	mailpitImage  = "axllent/mailpit:v1.34.0@sha256:23a2ef85bc50853ab3093645d1d64679afd8887e89da5e48a88940c172591a4e"
+	mailpitImage  = "axllent/mailpit:v1.34.1@sha256:1c0beb8db617aa61841cfcbb166529a6c246f606059038e3b0bf08d609fbfb3d"
 )
 
 // The names under which the containers reach each other on the run's network.
@@ -70,9 +71,34 @@ func TestMain(m *testing.M) {
 		os.Exit(1)
 	}
 	env = e
+	if traces, err = startTraceReceiver(); err != nil {
+		fmt.Fprintln(os.Stderr, "start the trace receiver:", err)
+		e.stop(ctx)
+		os.Exit(1)
+	}
+	learn("password", databasePassword)
+	learn("secret", workloadSecret)
+	learn("password", smtpPassword, wrongPassword)
 	code := m.Run()
+	code = max(code, checkSample(ctx))
 	e.stop(ctx)
 	os.Exit(code)
+}
+
+// checkSample adds each subscription's dead letters to the run's sample, and reports what the
+// sample holds that it must not (N14). It returns the run's exit code for the sample.
+func checkSample(ctx context.Context) int {
+	for _, subscription := range []string{"invitations", "principals"} {
+		if err := sampleDeadLetters(ctx, subscription); err != nil {
+			fmt.Fprintln(os.Stderr, "sample the dead letters of "+subscription+":", err)
+			return 1
+		}
+	}
+	if found := violations(); len(found) > 0 {
+		fmt.Fprintf(os.Stderr, "N14: the sample of the run holds what it must not, %d times:\n%s\n", len(found), strings.Join(found, "\n"))
+		return 1
+	}
+	return 0
 }
 
 func startEnvironment(ctx context.Context) (*environment, error) {
@@ -118,26 +144,43 @@ func startEnvironment(ctx context.Context) (*environment, error) {
 // once it knows the port that Docker mapped for this process.
 const kafkaAdvertised = "/tmp/advertised-listeners"
 
-// startKafka starts one broker in KRaft mode with two listeners: INTERNAL, which the containers
-// reach as kafka:9092, and EXTERNAL, which this process reaches through its mapped port.
+// kafkaTLSPort is the broker's listener over TLS, with a certificate for the name kafka from the
+// run's authority, as the brokers of the VM profile have (ticket T19), and kafkaForeignPort one
+// whose certificate for the same name another authority issued. kafkaKeystores is where the broker
+// reads the key and the certificate of each of them.
+const (
+	kafkaTLSPort     = 9095
+	kafkaForeignPort = 9096
+	kafkaKeystores   = "/tmp/keystores"
+)
+
+// startKafka starts one broker in KRaft mode with the listeners INTERNAL, which the containers
+// reach as kafka:9092, EXTERNAL, which this process reaches through its mapped port, and the two
+// listeners over TLS.
 func (e *environment) startKafka(ctx context.Context) error {
 	var err error
 	e.kafka, err = testcontainers.Run(ctx, kafkaImage,
 		network.WithNetwork([]string{kafkaHost}, e.network),
 		testcontainers.WithExposedPorts("9093/tcp"),
 		testcontainers.WithEnv(map[string]string{
-			"KAFKA_NODE_ID":                                  "1",
-			"KAFKA_PROCESS_ROLES":                            "broker,controller",
-			"KAFKA_LISTENERS":                                "INTERNAL://0.0.0.0:9092,EXTERNAL://0.0.0.0:9093,CONTROLLER://0.0.0.0:9094",
-			"KAFKA_LISTENER_SECURITY_PROTOCOL_MAP":           "INTERNAL:PLAINTEXT,EXTERNAL:PLAINTEXT,CONTROLLER:PLAINTEXT",
-			"KAFKA_INTER_BROKER_LISTENER_NAME":               "INTERNAL",
-			"KAFKA_CONTROLLER_LISTENER_NAMES":                "CONTROLLER",
-			"KAFKA_CONTROLLER_QUORUM_VOTERS":                 "1@localhost:9094",
-			"KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR":         "1",
-			"KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR": "1",
-			"KAFKA_TRANSACTION_STATE_LOG_MIN_ISR":            "1",
-			"KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS":         "0",
-			"KAFKA_AUTO_CREATE_TOPICS_ENABLE":                "false",
+			"KAFKA_NODE_ID":                        "1",
+			"KAFKA_PROCESS_ROLES":                  "broker,controller",
+			"KAFKA_LISTENERS":                      "INTERNAL://0.0.0.0:9092,EXTERNAL://0.0.0.0:9093,CONTROLLER://0.0.0.0:9094,TLS://0.0.0.0:9095,FOREIGN://0.0.0.0:9096",
+			"KAFKA_LISTENER_SECURITY_PROTOCOL_MAP": "INTERNAL:PLAINTEXT,EXTERNAL:PLAINTEXT,CONTROLLER:PLAINTEXT,TLS:SSL,FOREIGN:SSL",
+			// Each listener over TLS reads its key and certificate from one PEM file. The image's
+			// own checks of SSL apply only to a listener named SSL, which neither is.
+			"KAFKA_LISTENER_NAME_TLS_SSL_KEYSTORE_TYPE":         "PEM",
+			"KAFKA_LISTENER_NAME_TLS_SSL_KEYSTORE_LOCATION":     kafkaKeystores + "/tls.pem",
+			"KAFKA_LISTENER_NAME_FOREIGN_SSL_KEYSTORE_TYPE":     "PEM",
+			"KAFKA_LISTENER_NAME_FOREIGN_SSL_KEYSTORE_LOCATION": kafkaKeystores + "/foreign.pem",
+			"KAFKA_INTER_BROKER_LISTENER_NAME":                  "INTERNAL",
+			"KAFKA_CONTROLLER_LISTENER_NAMES":                   "CONTROLLER",
+			"KAFKA_CONTROLLER_QUORUM_VOTERS":                    "1@localhost:9094",
+			"KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR":            "1",
+			"KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR":    "1",
+			"KAFKA_TRANSACTION_STATE_LOG_MIN_ISR":               "1",
+			"KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS":            "0",
+			"KAFKA_AUTO_CREATE_TOPICS_ENABLE":                   "false",
 		}),
 		testcontainers.WithEntrypoint("sh", "-c",
 			"while [ ! -f "+kafkaAdvertised+" ]; do sleep 0.1; done; "+
@@ -151,7 +194,11 @@ func (e *environment) startKafka(ctx context.Context) error {
 				if err != nil {
 					return err
 				}
-				advertised := "INTERNAL://" + kafkaHost + ":9092,EXTERNAL://" + endpoint
+				if err := e.copyKeystores(ctx, c); err != nil {
+					return err
+				}
+				advertised := "INTERNAL://" + kafkaHost + ":9092,EXTERNAL://" + endpoint +
+					fmt.Sprintf(",TLS://%s:%d,FOREIGN://%[1]s:%d", kafkaHost, kafkaTLSPort, kafkaForeignPort)
 				if err := c.CopyToContainer(ctx, []byte(advertised), kafkaAdvertised, 0o644); err != nil {
 					return err
 				}
@@ -164,6 +211,29 @@ func (e *environment) startKafka(ctx context.Context) error {
 	}
 	e.kafkaBrokers, err = e.kafka.PortEndpoint(ctx, "9093/tcp", "")
 	return err
+}
+
+// copyKeystores gives the broker the keystore of each listener over TLS: one for the name kafka
+// from the run's authority, and one for the same name from an authority that no instance trusts.
+func (e *environment) copyKeystores(ctx context.Context, c testcontainers.Container) error {
+	foreign, err := fixture.NewAuthority()
+	if err != nil {
+		return err
+	}
+	for _, keystore := range []struct {
+		file      string
+		authority *fixture.Authority
+	}{{"tls.pem", e.ca}, {"foreign.pem", foreign}} {
+		certificate, err := keystore.authority.Issue(kafkaHost)
+		if err != nil {
+			return err
+		}
+		content := append(append([]byte{}, certificate.KeyPEM...), certificate.PEM...)
+		if err := c.CopyToContainer(ctx, content, kafkaKeystores+"/"+keystore.file, 0o644); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // startMailpit starts Mailpit with STARTTLS required, from a certificate for the name mailpit that

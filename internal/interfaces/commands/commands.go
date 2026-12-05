@@ -168,7 +168,7 @@ func printNotification(out io.Writer, n support.Notification) {
 			field(out, 3, "started at", stamp(a.StartedAt))
 			field(out, 3, "ended at", stamp(a.EndedAt))
 			field(out, 3, "outcome", orNone(string(a.Outcome)))
-			field(out, 3, "smtp phase", orNone(a.Phase))
+			field(out, 3, "smtp phase", orNone(string(a.Phase)))
 			field(out, 3, "reply code", orNone(code(a.ReplyCode)))
 			field(out, 3, "message id", orNone(a.MessageID))
 			field(out, 3, "reply text", held(a.ReplyTextHeld))

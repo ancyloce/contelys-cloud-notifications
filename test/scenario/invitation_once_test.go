@@ -105,7 +105,7 @@ func TestTheFamilysOtherEventsAreSkipped(t *testing.T) {
 	n, edge := invitationScenario(t)
 	invitation := newInvitation()
 	edge.organizationAccess.Know(invitation.id, valid(invitation.address))
-	org, principal := invitation.organization, "principal-"+uuid.NewString()
+	org, principal := invitation.organization, newPrincipal()
 	others := []event{
 		familyEvent(org, &organization.OrganizationCreated{OrganizationId: org}),
 		familyEvent(org, &organization.MemberJoined{OrganizationId: org, PrincipalId: principal, AuthorityVersion: 1, Revision: 1}),

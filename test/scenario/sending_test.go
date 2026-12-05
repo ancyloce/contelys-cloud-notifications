@@ -238,10 +238,10 @@ func TestAnOutcomeThatCannotBeWrittenIsWrittenAgain(t *testing.T) {
 }
 
 // While smtp.tls requires TLS, a mail server that offers none receives no content and no
-// credential, and the send attempt is refused temporarily. Notifications has no SMTP credential
-// yet, so the scenario shows that no AUTH is sent at all.
+// credential, and the send attempt is refused temporarily. The instance has a credential (ticket
+// T22), and the mail server receives no AUTH and nothing of the credential.
 func TestAMailServerWithoutTLSReceivesNothing(t *testing.T) {
-	n, _, invitation := sendingScenario(t, defaults(t))
+	n, _, invitation := sendingScenario(t, withCredential(defaults(t)))
 	plain := env.smtpProxy.offerNoTLS(t)
 	issued := invitation.issued()
 	publish(t, issued)
@@ -256,6 +256,9 @@ func TestAMailServerWithoutTLSReceivesNothing(t *testing.T) {
 			if strings.HasPrefix(command, refused) {
 				t.Errorf("a mail server without TLS received %s", command)
 			}
+		}
+		if strings.Contains(command, strings.ToUpper(smtpPassword)) || strings.Contains(command, plainCredential()) {
+			t.Errorf("a mail server without TLS received the credential: %s", command)
 		}
 	}
 	if got := len(messagesTo(t, invitation.address)); got != 0 {

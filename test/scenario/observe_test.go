@@ -13,6 +13,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/testcontainers/testcontainers-go"
 )
 
 // observeFor is how long a scenario waits for an email or a log line that it expects.
@@ -135,16 +137,23 @@ type mailMessage struct {
 // messagesTo returns the messages that Mailpit holds for address.
 func messagesTo(t *testing.T, address string) []mailMessage {
 	t.Helper()
+	return messagesIn(t, env.mailpit, address)
+}
+
+// messagesIn returns the messages that the Mailpit of the container mailpit holds for address.
+func messagesIn(t *testing.T, mailpit *testcontainers.DockerContainer, address string) []mailMessage {
+	t.Helper()
 	var found struct {
 		Messages []struct {
 			ID string `json:"ID"`
 		} `json:"messages"`
 	}
-	mailpitAPI(t, "/api/v1/search?query="+url.QueryEscape(`to:"`+address+`"`), &found)
+	mailpitRequestTo(t, mailpit, http.MethodGet, "/api/v1/search?query="+url.QueryEscape(`to:"`+address+`"`), nil, &found)
 	messages := make([]mailMessage, 0, len(found.Messages))
 	for _, summary := range found.Messages {
 		var message mailMessage
-		mailpitAPI(t, "/api/v1/message/"+url.PathEscape(summary.ID), &message)
+		mailpitRequestTo(t, mailpit, http.MethodGet, "/api/v1/message/"+url.PathEscape(summary.ID), nil, &message)
+		learnIdentifier("Message-ID", strings.Trim(message.MessageID, "<>"))
 		messages = append(messages, message)
 	}
 	return messages
@@ -153,8 +162,15 @@ func messagesTo(t *testing.T, address string) []mailMessage {
 // waitMessagesTo waits until Mailpit holds at least count messages for address, and returns them.
 func waitMessagesTo(t *testing.T, address string, count int) []mailMessage {
 	t.Helper()
+	return waitMessagesIn(t, env.mailpit, address, count)
+}
+
+// waitMessagesIn waits until the Mailpit of the container mailpit holds at least count messages for
+// address, and returns them.
+func waitMessagesIn(t *testing.T, mailpit *testcontainers.DockerContainer, address string, count int) []mailMessage {
+	t.Helper()
 	return poll(t, observeFor, 500*time.Millisecond, func() ([]mailMessage, bool) {
-		messages := messagesTo(t, address)
+		messages := messagesIn(t, mailpit, address)
 		return messages, len(messages) >= count
 	}, func([]mailMessage) string {
 		return fmt.Sprintf("Mailpit never held %d messages for %s", count, address)
@@ -195,7 +211,14 @@ func setSenderChaos(t *testing.T, sender chaosTrigger) {
 // mailpitRequest sends body, if any, to path of Mailpit's API and reads the answer into answer.
 func mailpitRequest(t *testing.T, method, path string, body, answer any) {
 	t.Helper()
-	endpoint, err := env.mailpit.PortEndpoint(context.Background(), "8025/tcp", "http")
+	mailpitRequestTo(t, env.mailpit, method, path, body, answer)
+}
+
+// mailpitRequestTo sends body, if any, to path of the API of the Mailpit of the container mailpit,
+// and reads the answer into answer.
+func mailpitRequestTo(t *testing.T, mailpit *testcontainers.DockerContainer, method, path string, body, answer any) {
+	t.Helper()
+	endpoint, err := mailpit.PortEndpoint(context.Background(), "8025/tcp", "http")
 	if err != nil {
 		t.Fatal(err)
 	}

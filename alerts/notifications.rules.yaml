@@ -1,0 +1,54 @@
+# Notifications' alert rules (design section 10, ticket T17). Prometheus reads their series from GET
+# /metrics of each instance. Every threshold is a provisional value, to be set with the first
+# measurements. The tests beside this file, notifications.rules.test.yaml, run under promtool, and
+# the scenario suite also runs each rule against the series that an instance reported in a scenario.
+groups:
+  - name: notifications
+    rules:
+      # A notification delivery waits Ready while the mail server refuses temporarily, while a lookup
+      # before its send attempt cannot be answered, while a render is refused, and while send.paused
+      # is set. Every instance reports the same age, read from the database, so the rule takes the
+      # largest.
+      - alert: NotificationsNotificationDeliveryWaitsTooLong
+        expr: max(notifications_deliveries_oldest_ready_age_seconds) > 1800
+        for: 5m
+        annotations:
+          summary: A notification delivery has waited more than 30 minutes to be sent.
+          description: >-
+            Recipients wait for their email. Check the readiness signals mail, identity and kafka, the
+            warnings "a lookup could not be answered" and "a render was refused" in Notifications' log,
+            the send attempts by outcome and SMTP phase, and whether send.paused is set. Nothing is
+            taken off the queue to clear it.
+
+      # An uncertain send may have reached its recipient or not, and is never sent again (design
+      # section 06). Each instance counts the send attempts that it records uncertain, so the rule
+      # adds up the rise of every instance's count over the last hour, which increase carries over a
+      # restart. Neither a late reply that settles an uncertain send nor retention lowers a count.
+      # What notifications recover marks uncertain after a restore, while sending is paused, the
+      # operator's command records and no instance counts. Each instance reports its counts of
+      # uncertain send attempts from its start, at 0, so its first uncertain send rises them too.
+      # increase extrapolates to the edges of its window, which makes a rise of 2 a little more than
+      # 2, so the threshold is a whole 3.
+      - alert: NotificationsUncertainSendsRise
+        expr: sum(increase(notifications_send_attempts_total{outcome="UNCERTAIN"}[1h])) >= 3
+        annotations:
+          summary: At least 3 sends became uncertain within an hour.
+          description: >-
+            Connections to the mail server drop after the content, or instances stop during their send
+            attempts. Set send.paused, which keeps every send attempt, and find the cause in the send
+            attempts by SMTP phase and in notifications show. Nobody clears the queue or resends in
+            bulk.
+
+      # A subscription whose records wait unconsumed: a lookup at acceptance that cannot be answered,
+      # a 400 or a 403 from a neighbour, a database that refuses the acceptance, or no instance that
+      # consumes. Each instance reports the lag of the partitions that it holds, so the rule adds them
+      # up by subscription. The procedure after a restore waits for this lag to reach zero.
+      - alert: NotificationsConsumerLags
+        expr: sum by (messaging_consumer_group_name) (inbox_lag{messaging_consumer_group_name=~"notifications[.].+"}) > 0
+        for: 15m
+        annotations:
+          summary: "Events of the subscription {{ $labels.messaging_consumer_group_name }} have waited unconsumed for 15 minutes."
+          description: >-
+            The emails of those events are not accepted yet, and erasures wait. Check the lookups that
+            could not be answered by neighbour, status and code, the warning "a record waits to be
+            handed over again" in Notifications' log, and the readiness signals kafka and identity.

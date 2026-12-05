@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -26,9 +27,20 @@ import (
 	"go.yaml.in/yaml/v3"
 )
 
+// image is the image under test: the one that the image target built, or the tag of it that
+// SCENARIO_IMAGE_TAG names. A run that tests a build of its own tags the build and sets the
+// variable, so that a parallel run's build under the same name does not replace it.
+var image = tagged("contelys/notifications", os.Getenv("SCENARIO_IMAGE_TAG"))
+
+// tagged is repository with tag, or repository alone when tag is empty.
+func tagged(repository, tag string) string {
+	if tag == "" {
+		return repository
+	}
+	return repository + ":" + tag
+}
+
 const (
-	// image is the image that the image target built.
-	image = "contelys/notifications"
 	// hostGateway is how the container reaches the fakes that run in this process.
 	hostGateway = "host.docker.internal"
 	// listener is the container port of Notifications' health endpoints, served over TLS with a
@@ -126,6 +138,7 @@ func defaults(t *testing.T) settings {
 		"send":      map[string]any{"paused": false, "concurrency": 4, "attempts": 5, "backoff": map[string]any{"first": "1m", "longest": "1h"}},
 		"links":     map[string]any{"base": "https://app.example.test"},
 		"retention": map[string]any{"personalData": "720h", "identities": "384h"},
+		"telemetry": map[string]any{"collector_url": traces.url()},
 	}
 }
 
@@ -143,6 +156,8 @@ func (s settings) set(path string, value any) settings {
 // instance is one running Notifications container.
 type instance struct {
 	container *testcontainers.DockerContainer
+	// sampled is set once the instance is in the run's sample (N14).
+	sampled bool
 }
 
 // files are what the instance reads: its configuration, the certificates and its secrets.
@@ -164,6 +179,7 @@ func files(t *testing.T, s settings, omit ...string) []testcontainers.ContainerF
 		configDir + "/smtp-ca.crt":        env.ca.PEM,
 		secretsDir + "/database-password": []byte(databasePassword + "\n"),
 		secretsDir + "/workload-secret":   []byte(workloadSecret + "\n"),
+		smtpPasswordFile:                  []byte(smtpPassword + "\n"),
 	}
 	var out []testcontainers.ContainerFile
 	for path, content := range all {
@@ -199,6 +215,7 @@ func run(t *testing.T, s settings, ready wait.Strategy, omit ...string) *instanc
 	}
 	n := &instance{container: c}
 	t.Cleanup(func() {
+		sampleInstance(t, n)
 		if t.Failed() {
 			t.Logf("Notifications' log:\n%s", logsOf(c))
 		}
@@ -244,6 +261,7 @@ func applyLive(t *testing.T, n *instance, s settings) {
 // removes its container. Its database stays.
 func stopInstance(t *testing.T, n *instance) {
 	t.Helper()
+	sampleInstance(t, n)
 	if err := testcontainers.TerminateContainer(n.container); err != nil {
 		t.Fatalf("stop Notifications: %v", err)
 	}
