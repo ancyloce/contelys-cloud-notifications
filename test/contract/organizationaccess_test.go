@@ -9,7 +9,8 @@ import (
 
 // Notifications calls lookUpInvitation with a workload token, which Identity issues only as
 // Organization Access's access file permits, and acts on what every baseline gives: the four fields
-// that the answer requires, valid as a boolean, a 404 with the code not_found and a 401.
+// that the answer requires, each of the type that Notifications reads, a 404 with the code
+// not_found and a 401.
 func TestTheInvitationLookupIsOpenToNotificationsWithWhatItActsOn(t *testing.T) {
 	var access struct {
 		Operations map[string][]string `yaml:"operations"`
@@ -19,7 +20,7 @@ func TestTheInvitationLookupIsOpenToNotificationsWithWhatItActsOn(t *testing.T) 
 		t.Errorf("Organization Access's access file lists %v for lookUpInvitation, without notifications", access.Operations["lookUpInvitation"])
 	}
 
-	for _, b := range baselines(t) {
+	for _, b := range baselines(t, organizationAccess) {
 		t.Run(b.name, func(t *testing.T) {
 			var contract struct {
 				Paths map[string]struct {
@@ -30,13 +31,7 @@ func TestTheInvitationLookupIsOpenToNotificationsWithWhatItActsOn(t *testing.T) 
 					} `yaml:"get"`
 				} `yaml:"paths"`
 				Components struct {
-					Schemas map[string]struct {
-						Required   []string `yaml:"required"`
-						Properties map[string]struct {
-							Type string `yaml:"type"`
-						} `yaml:"properties"`
-						Enum []string `yaml:"enum"`
-					} `yaml:"schemas"`
+					Schemas map[string]openapiSchema `yaml:"schemas"`
 				} `yaml:"components"`
 			}
 			read(t, b.openapi, "openapi/organization-access/openapi.yaml", &contract)
@@ -50,13 +45,15 @@ func TestTheInvitationLookupIsOpenToNotificationsWithWhatItActsOn(t *testing.T) 
 				t.Errorf("lookUpInvitation asks for %v, want a workload token", lookup.Security)
 			}
 			answer := contract.Components.Schemas["InvitationLookup"]
-			for _, field := range []string{"address", "valid", "organizationName", "role"} {
-				if !slices.Contains(answer.Required, field) {
-					t.Errorf("the answer of lookUpInvitation does not require %s: %v", field, answer.Required)
+			for _, field := range []struct{ name, kind string }{
+				{"address", "string"}, {"valid", "boolean"}, {"organizationName", "string"}, {"role", "string"},
+			} {
+				if !slices.Contains(answer.Required, field.name) {
+					t.Errorf("the answer of lookUpInvitation does not require %s: %v", field.name, answer.Required)
 				}
-			}
-			if kind := answer.Properties["valid"].Type; kind != "boolean" {
-				t.Errorf("valid in the answer of lookUpInvitation is of type %q, and Notifications reads a boolean", kind)
+				if kind := resolved(answer.Properties[field.name], contract.Components.Schemas).Type; kind != field.kind {
+					t.Errorf("%s in the answer of lookUpInvitation is of type %q, and Notifications reads a %s", field.name, kind, field.kind)
+				}
 			}
 			// A 404 with the code not_found suppresses the notification delivery, and a 401 gets a new
 			// workload token.

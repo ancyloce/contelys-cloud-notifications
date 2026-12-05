@@ -88,12 +88,17 @@ func refuseOutcomes(t *testing.T, s settings) (accept func()) {
 }
 
 // refuseAcceptance makes the database refuse every acceptance transaction, which inserts a
-// notification delivery, until the returned function is called.
+// notification delivery, until the returned function is called. The constraint's error names the
+// notification delivery's address, as an error from outside Notifications may carry personal data.
 func refuseAcceptance(t *testing.T, s settings) (accept func()) {
 	t.Helper()
-	admin(t, s.database(), "ALTER TABLE notification_delivery ADD CONSTRAINT scenario_refuse_acceptance CHECK (false) NOT VALID")
+	admin(t, s.database(), `CREATE FUNCTION scenario_refuse_acceptance(address text) RETURNS boolean LANGUAGE plpgsql
+		AS $$ BEGIN RAISE EXCEPTION 'scenario: no notification delivery to %', address; END $$`)
+	admin(t, s.database(), `ALTER TABLE notification_delivery ADD CONSTRAINT scenario_refuse_acceptance
+		CHECK (scenario_refuse_acceptance(address)) NOT VALID`)
 	return func() {
 		admin(t, s.database(), "ALTER TABLE notification_delivery DROP CONSTRAINT scenario_refuse_acceptance")
+		admin(t, s.database(), "DROP FUNCTION scenario_refuse_acceptance(text)")
 	}
 }
 

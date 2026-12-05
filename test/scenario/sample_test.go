@@ -34,15 +34,18 @@ import (
 // log lines, the metrics that each instance exposes at the end of its scenario, the spans that the
 // instances send, and the dead letters of each subscription. At the end of the run nothing in the
 // sample may hold what the run knows to be an address, a variable, a password or a token, as it is
-// or as a URL carries it, nor an address of the scenarios' domain but the sender's.
+// or as a URL carries it, nor an address of the scenarios' domain but the sender's. Nor may the
+// metrics hold what the run knows to be the identifier of a principal or an invitation, or a
+// Message-ID, which no label carries (spec, "Signals"), while a log line may, for support.
 
-// personal is what the run knows to be personal data or a credential, each value with its kind. The
-// harness learns the values where they arise: what the fakes answer Notifications, and the secrets
-// that each instance reads.
+// personal is what the run knows to be personal data or a credential, each value with its kind, and
+// the identifiers that only the metrics may not hold. The harness learns the values where they
+// arise: what the fakes answer Notifications, the secrets that each instance reads, the
+// identifiers of the scenarios' events and the Message-IDs of the messages that Mailpit received.
 var personal = struct {
 	sync.Mutex
-	kinds map[string]string
-}{kinds: map[string]string{}}
+	kinds, identifiers map[string]string
+}{kinds: map[string]string{}, identifiers: map[string]string{}}
 
 // shortest is the shortest value that the sample is searched for: a shorter one would be found by
 // chance, as the role "editor" would be.
@@ -52,9 +55,21 @@ const shortest = 8
 func learn(kind string, values ...string) {
 	personal.Lock()
 	defer personal.Unlock()
+	record(personal.kinds, kind, values...)
+}
+
+// learnIdentifier records value, of kind, as an identifier that no label may carry.
+func learnIdentifier(kind, value string) {
+	personal.Lock()
+	defer personal.Unlock()
+	record(personal.identifiers, kind, value)
+}
+
+// record records values of kind in known, but a value shorter than shortest.
+func record(known map[string]string, kind string, values ...string) {
 	for _, value := range values {
 		if len(value) >= shortest {
-			personal.kinds[value] = kind
+			known[value] = kind
 		}
 	}
 }
@@ -302,14 +317,17 @@ var addressForm = regexp.MustCompile(`[A-Za-z0-9._%+-]+(?:@|%40)example\.test`)
 
 // violations checks the sample at the end of the run, and returns what it holds that it must not: a
 // value that the run knows to be personal data or a credential, in any piece, as it is or as a URL
-// carries it, and an address of the scenarios' domain. It also returns what the sample lacks: the
-// metrics of an instance that ran, and spans. A sample that lacks them would pass by holding
-// nothing.
+// carries it, an identifier that no label may carry, in the metrics, and an address of the
+// scenarios' domain. It also returns what the sample lacks: the metrics of an instance that ran,
+// and spans. A sample that lacks them would pass by holding nothing.
 func violations() []string {
 	personal.Lock()
 	kinds := maps.Clone(personal.kinds)
+	maps.Copy(kinds, personal.identifiers)
+	// Every piece is searched for personal data, and the metrics for the identifiers too.
+	personalData := slices.Sorted(maps.Keys(personal.kinds))
+	personalDataAndIdentifiers := slices.Sorted(maps.Keys(kinds))
 	personal.Unlock()
-	values := slices.Sorted(maps.Keys(kinds))
 	sample.Lock()
 	pieces := slices.Clone(sample.pieces)
 	sample.Unlock()
@@ -317,11 +335,13 @@ func violations() []string {
 	var found []string
 	logs, scrapes, spans := 0, 0, 0
 	for _, piece := range pieces {
+		searched := personalData
 		switch {
 		case strings.HasPrefix(piece.source, logOf):
 			logs++
 		case strings.HasPrefix(piece.source, metricsOf):
 			scrapes++
+			searched = personalDataAndIdentifiers
 		case piece.source == spansOfRun:
 			spans++
 		case strings.HasPrefix(piece.source, unscraped):
@@ -329,7 +349,7 @@ func violations() []string {
 			continue
 		}
 		for _, line := range strings.Split(piece.text, "\n") {
-			for _, value := range values {
+			for _, value := range searched {
 				if strings.Contains(line, value) || strings.Contains(line, url.QueryEscape(value)) || strings.Contains(line, url.PathEscape(value)) {
 					found = append(found, fmt.Sprintf("%s holds %s %q…: %s", piece.source, article(kinds[value]), value[:shortest], shorten(line)))
 				}
@@ -351,8 +371,9 @@ func violations() []string {
 	return found
 }
 
+// article is kind with its indefinite article.
 func article(kind string) string {
-	if strings.HasPrefix(kind, "a") {
+	if strings.ContainsAny(kind[:1], "aeiou") {
 		return "an " + kind
 	}
 	return "a " + kind

@@ -7,6 +7,7 @@ package gen
 
 import (
 	"context"
+	"time"
 )
 
 const notificationDeliveriesByState = `-- name: NotificationDeliveriesByState :many
@@ -41,7 +42,7 @@ func (q *Queries) NotificationDeliveriesByState(ctx context.Context) ([]Notifica
 
 const oldestWaits = `-- name: OldestWaits :one
 SELECT
-    coalesce(extract(epoch FROM now() - (
+    coalesce(extract(epoch FROM $1::timestamptz - (
         SELECT min(n.accepted_at) FROM notification_delivery d JOIN notification n ON n.id = d.notification_id
         WHERE d.state = 'READY')), 0)::float8 AS oldest_ready,
     coalesce(extract(epoch FROM now() - (
@@ -54,10 +55,11 @@ type OldestWaitsRow struct {
 }
 
 // How long the oldest READY notification delivery has waited since its notification was accepted,
-// and how long the oldest UNCERTAIN one has been uncertain, in seconds, or 0 without one. Both are
-// read on the database's clock, which also stamps accepted_at and final_at.
-func (q *Queries) OldestWaits(ctx context.Context) (OldestWaitsRow, error) {
-	row := q.db.QueryRow(ctx, oldestWaits)
+// and how long the oldest UNCERTAIN one has been uncertain, in seconds, or 0 without one. Each age
+// is read on the clock that stamped its start: accepted_at on an instance's clock, which
+// instance_now reads, and final_at on the database's, whose trigger stamps it.
+func (q *Queries) OldestWaits(ctx context.Context, instanceNow time.Time) (OldestWaitsRow, error) {
+	row := q.db.QueryRow(ctx, oldestWaits, instanceNow)
 	var i OldestWaitsRow
 	err := row.Scan(&i.OldestReady, &i.OldestUncertain)
 	return i, err

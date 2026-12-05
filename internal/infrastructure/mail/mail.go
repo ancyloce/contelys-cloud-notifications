@@ -42,25 +42,6 @@ func ParseTLSMode(s string) (TLSMode, error) {
 	return "", errors.New("smtp.tls must be starttls, implicit or none")
 }
 
-// The SMTP phases that a send attempt records as the one it reached.
-const (
-	// phaseMessage is a message that could not be composed, which no mail server ever saw.
-	phaseMessage = "message"
-	phaseConnect = "connect"
-	// phaseAuth is the AUTH after TLS, whose refusal is temporary whatever its reply (design,
-	// section 05): the credential is the configuration's fault, and the message never reached the
-	// server.
-	phaseAuth    = "auth"
-	phaseMail    = "mail"
-	phaseRcpt    = "rcpt"
-	phaseData    = "data"
-	phaseContent = "content"
-	// phaseEndOfData is the final reply after the content, which alone decides acceptance.
-	phaseEndOfData = "end-of-data"
-	// phaseReset is the RSET after an acceptance.
-	phaseReset = "reset"
-)
-
 // Server is the configured mail server.
 type Server struct {
 	Host string
@@ -141,10 +122,10 @@ func (s Server) Send(ctx context.Context, e sending.Email) notifications.Submiss
 	// A message that cannot be composed reaches no mail server, which therefore refused nothing for
 	// good: only a reply makes a refusal permanent.
 	if err := message.From(s.From); err != nil {
-		return refused(submission, phaseMessage, 0)
+		return refused(submission, notifications.PhaseMessage, 0)
 	}
 	if err := message.To(e.To); err != nil {
-		return refused(submission, phaseMessage, 0)
+		return refused(submission, notifications.PhaseMessage, 0)
 	}
 	message.Subject(e.Subject)
 	message.SetDate()
@@ -154,25 +135,25 @@ func (s Server) Send(ctx context.Context, e sending.Email) notifications.Submiss
 	credential, err := s.credential()
 	if err != nil {
 		// The password's file cannot be read: no AUTH was sent, and nothing was refused for good.
-		return refusedTemporarily(submission, phaseAuth, 0)
+		return refusedTemporarily(submission, notifications.PhaseAuth, 0)
 	}
 	connecting, err := s.client(s.Command, credential...)
 	if err != nil {
-		return refused(submission, phaseMessage, 0)
+		return refused(submission, notifications.PhaseMessage, 0)
 	}
 	submitting, err := s.client(s.Content)
 	if err != nil {
-		return refused(submission, phaseMessage, 0)
+		return refused(submission, notifications.PhaseMessage, 0)
 	}
 	dial, cancel := context.WithTimeout(ctx, s.Connect)
 	defer cancel()
 	connection, err := connecting.DialToSMTPClientWithContext(dial)
 	if err != nil {
 		if authenticationFailed(err) {
-			return refusedTemporarily(submission, phaseAuth, replyCode(err))
+			return refusedTemporarily(submission, notifications.PhaseAuth, replyCode(err))
 		}
 		// Nothing of the message was sent, so only a 5xx reply makes the refusal permanent.
-		return refused(submission, phaseConnect, replyCode(err))
+		return refused(submission, notifications.PhaseConnect, replyCode(err))
 	}
 	// The QUIT after the submission decides nothing, so its failure is not reported.
 	defer func() { _ = submitting.CloseWithSMTPClient(connection) }()
@@ -184,65 +165,65 @@ func (s Server) Send(ctx context.Context, e sending.Email) notifications.Submiss
 // the recipient, so it is never kept.
 func classify(submission notifications.Submission, message *gomail.Msg, err error) notifications.Submission {
 	if err == nil {
-		return accepted(submission, phaseEndOfData, message)
+		return accepted(submission, notifications.PhaseEndOfData, message)
 	}
 	var sendErr *gomail.SendError
 	if !errors.As(err, &sendErr) {
 		// No phase is known, so the message may have been received: only a reply decides.
-		return uncertain(submission, phaseEndOfData)
+		return uncertain(submission, notifications.PhaseEndOfData)
 	}
 	switch sendErr.Reason {
 	case gomail.ErrSMTPReset:
 		// The final 250 after the content came before the RSET failed.
-		return accepted(submission, phaseReset, message)
+		return accepted(submission, notifications.PhaseReset, message)
 	case gomail.ErrSMTPDataClose:
 		if code := sendErr.ErrorCode(); code != 0 {
-			return refused(submission, phaseEndOfData, code)
+			return refused(submission, notifications.PhaseEndOfData, code)
 		}
 		// The content was sent and no reply came: a timeout or a disconnect.
-		return uncertain(submission, phaseEndOfData)
+		return uncertain(submission, notifications.PhaseEndOfData)
 	case gomail.ErrWriteContent:
 		// The content ended before its final dot, which the mail server needs to accept it.
-		return refused(submission, phaseContent, sendErr.ErrorCode())
+		return refused(submission, notifications.PhaseContent, sendErr.ErrorCode())
 	case gomail.ErrSMTPMailFrom:
-		return refused(submission, phaseMail, sendErr.ErrorCode())
+		return refused(submission, notifications.PhaseMail, sendErr.ErrorCode())
 	case gomail.ErrSMTPRcptTo:
-		return refused(submission, phaseRcpt, sendErr.ErrorCode())
+		return refused(submission, notifications.PhaseRcpt, sendErr.ErrorCode())
 	case gomail.ErrSMTPData:
-		return refused(submission, phaseData, sendErr.ErrorCode())
+		return refused(submission, notifications.PhaseData, sendErr.ErrorCode())
 	case gomail.ErrConnCheck:
-		return refused(submission, phaseConnect, sendErr.ErrorCode())
+		return refused(submission, notifications.PhaseConnect, sendErr.ErrorCode())
 	default:
 		// go-mail could not compose the message for the server, which refused nothing by a reply.
-		return refused(submission, phaseMessage, sendErr.ErrorCode())
+		return refused(submission, notifications.PhaseMessage, sendErr.ErrorCode())
 	}
 }
 
 // refused is a refusal before the mail server accepted the message: permanent for a 5xx reply,
 // and temporary for a 4xx reply or none.
-func refused(s notifications.Submission, phase string, code int) notifications.Submission {
+func refused(s notifications.Submission, phase notifications.Phase, code int) notifications.Submission {
 	if code >= 500 {
 		return refusedPermanently(s, phase, code)
 	}
 	return refusedTemporarily(s, phase, code)
 }
 
-func refusedTemporarily(s notifications.Submission, phase string, code int) notifications.Submission {
+func refusedTemporarily(s notifications.Submission, phase notifications.Phase, code int) notifications.Submission {
 	s.Outcome, s.Phase, s.ReplyCode = notifications.OutcomeRefusedTemporarily, phase, code
 	return s
 }
 
-func refusedPermanently(s notifications.Submission, phase string, code int) notifications.Submission {
+func refusedPermanently(s notifications.Submission, phase notifications.Phase, code int) notifications.Submission {
 	s.Outcome, s.Phase, s.ReplyCode = notifications.OutcomeRefusedPermanently, phase, code
 	return s
 }
 
-func accepted(s notifications.Submission, phase string, message *gomail.Msg) notifications.Submission {
+func accepted(s notifications.Submission, phase notifications.Phase, message *gomail.Msg) notifications.Submission {
 	s.Outcome, s.Phase, s.ReplyCode, s.ReplyText = notifications.OutcomeAccepted, phase, 250, message.ServerResponse()
 	return s
 }
 
-func uncertain(s notifications.Submission, phase string) notifications.Submission {
+func uncertain(s notifications.Submission, phase notifications.Phase) notifications.Submission {
 	s.Outcome, s.Phase = notifications.OutcomeUncertain, phase
 	return s
 }

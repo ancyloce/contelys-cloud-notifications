@@ -20,13 +20,14 @@ type Backlog struct {
 	OldestReady, OldestUncertain time.Duration
 }
 
-// Backlog reads the state of the ledger's notification deliveries.
-func (l *Ledger) Backlog(ctx context.Context) (Backlog, error) {
+// Backlog reads the state of the ledger's notification deliveries at now, on the instance's clock,
+// which stamps a notification's acceptance.
+func (l *Ledger) Backlog(ctx context.Context, now time.Time) (Backlog, error) {
 	rows, err := l.queries.NotificationDeliveriesByState(ctx)
 	if err != nil {
 		return Backlog{}, fmt.Errorf("postgres: %w", err)
 	}
-	waits, err := l.queries.OldestWaits(ctx)
+	waits, err := l.queries.OldestWaits(ctx, now)
 	if err != nil {
 		return Backlog{}, fmt.Errorf("postgres: %w", err)
 	}

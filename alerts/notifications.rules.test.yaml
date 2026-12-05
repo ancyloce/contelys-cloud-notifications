@@ -42,14 +42,17 @@ tests:
         alertname: NotificationsNotificationDeliveryWaitsTooLong
         exp_alerts: []
 
-  # Three sends become uncertain at the 60th minute, which both instances report. The rule fires
+  # Three sends become uncertain at the 60th minute: two whose final reply never came on one
+  # instance, and one that a stopped run left, which the other instance rescued. The rule fires
   # within the hour after, and is silent again once the hour has passed.
   - interval: 1m
     input_series:
-      - series: 'notifications_deliveries{state="UNCERTAIN",instance="notifications-1"}'
-        values: '0x60 3x90'
-      - series: 'notifications_deliveries{state="UNCERTAIN",instance="notifications-2"}'
-        values: '0x60 3x90'
+      - series: 'notifications_send_attempts_total{outcome="UNCERTAIN",smtp_phase="end-of-data",instance="notifications-1"}'
+        values: '0x60 2x90'
+      - series: 'notifications_send_attempts_total{outcome="UNCERTAIN",smtp_phase="none",instance="notifications-2"}'
+        values: '0x60 1x90'
+      - series: 'notifications_send_attempts_total{outcome="ACCEPTED",smtp_phase="end-of-data",instance="notifications-2"}'
+        values: '0+1x150'
     alert_rule_test:
       - eval_time: 50m
         alertname: NotificationsUncertainSendsRise
@@ -71,12 +74,30 @@ tests:
   # Two sends become uncertain within an hour, fewer than the threshold, and the rule stays silent.
   - interval: 1m
     input_series:
-      - series: 'notifications_deliveries{state="UNCERTAIN",instance="notifications-1"}'
+      - series: 'notifications_send_attempts_total{outcome="UNCERTAIN",smtp_phase="end-of-data",instance="notifications-1"}'
         values: '0x60 1x10 2x80'
     alert_rule_test:
       - eval_time: 100m
         alertname: NotificationsUncertainSendsRise
         exp_alerts: []
+
+  # Two sends become uncertain, the instance restarts and reports its count from 0 again, and a third
+  # send becomes uncertain within the same hour: the rule counts all three.
+  - interval: 1m
+    input_series:
+      - series: 'notifications_send_attempts_total{outcome="UNCERTAIN",smtp_phase="end-of-data",instance="notifications-1"}'
+        values: '0x30 2x9 0x4 1x30'
+    alert_rule_test:
+      - eval_time: 70m
+        alertname: NotificationsUncertainSendsRise
+        exp_alerts:
+          - exp_annotations:
+              summary: At least 3 sends became uncertain within an hour.
+              description: >-
+                Connections to the mail server drop after the content, or instances stop during their send
+                attempts. Set send.paused, which keeps every send attempt, and find the cause in the send
+                attempts by SMTP phase and in notifications show. Nobody clears the queue or resends in
+                bulk.
 
   # A record of the subscription invitations waits on one instance, while the other instance's
   # partitions are consumed. Another deployable's subscription lags too, which is no concern of

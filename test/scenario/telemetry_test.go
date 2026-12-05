@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -29,20 +30,41 @@ import (
 )
 
 // The names of the series that Prometheus reads from an instance (design, section 10). The lag of a
-// subscription is the shared service library's inbox.lag, and the time that a job took its job
-// queue's messaging.process.duration.
+// subscription is the shared service library's inbox.lag, the time that a job took its job queue's
+// messaging.process.duration, and a call that no workload token could be had for its token
+// holder's workload_token.failures.
 const (
 	notificationDeliveries = "notifications_deliveries"
 	oldestReady            = "notifications_deliveries_oldest_ready_age_seconds"
 	oldestUncertain        = "notifications_deliveries_oldest_uncertain_age_seconds"
 	sendAttempts           = "notifications_send_attempts_total"
-	acceptanceCount        = "notifications_acceptance_duration_seconds_count"
+	acceptanceDurations    = "notifications_acceptance_duration_seconds"
+	acceptanceCount        = acceptanceDurations + "_count"
 	skippedEvents          = "notifications_events_skipped_total"
 	lookupsFailed          = "notifications_lookups_failed_total"
 	rendersRefused         = "notifications_renders_refused_total"
 	consumerLag            = "inbox_lag"
-	jobDurationsCount      = "messaging_process_duration_seconds_count"
+	jobDurations           = "messaging_process_duration_seconds"
+	jobDurationsCount      = jobDurations + "_count"
+	tokenFailures          = "workload_token_failures_total"
 )
+
+// designLabels are the labels of each series that Prometheus reads from an instance, as the
+// design's table gives them (section 10). The series _bucket, _sum and _count of a histogram carry
+// its labels, and _bucket the label le too.
+var designLabels = map[string][]string{
+	notificationDeliveries: {"state"},
+	oldestReady:            nil,
+	oldestUncertain:        nil,
+	sendAttempts:           {"outcome", "smtp_phase"},
+	acceptanceDurations:    {"event_type"},
+	skippedEvents:          {"event_type"},
+	lookupsFailed:          {"neighbour", "status", "code"},
+	rendersRefused:         {"template_key", "reason"},
+	consumerLag:            {"messaging_consumer_group_name", "messaging_destination_name"},
+	jobDurations:           {"messaging_destination_name", "messaging_river_job_kind"},
+	tokenFailures:          {"workload_token_target"},
+}
 
 // invitationIssued is the type of an InvitationIssued, its ce_type and its event.type.
 var invitationIssued = string(proto.MessageName(&organization.InvitationIssued{}))
@@ -51,13 +73,18 @@ var invitationIssued = string(proto.MessageName(&organization.InvitationIssued{}
 // state, the age of the oldest Ready one and of the oldest uncertain send, the send attempts by
 // outcome and SMTP phase, the time from an event to its acceptance, the events skipped by type, the
 // lookups that could not be answered by neighbour, status and code, the consumer lag of the
-// subscription invitations and the time of each send job. The lookup fails once, so the invitation
-// is accepted on the second try, and an OrganizationCreated of the family is skipped. Every series
-// that an alert rule reads is one that the instance reports. The library reports a subscription's
+// subscription invitations, the time of each send job and the calls that no workload token could
+// be had for. Identity refuses the first token for Organization Access, and the lookup then fails
+// once, so the invitation is accepted on the third try, and an OrganizationCreated of the family
+// is skipped. The two
+// series of uncertain send attempts are reported from the start, at 0. Every series carries the
+// labels of the design's table and no others (spec, "Signals"), and every series that an alert
+// rule reads is one that the instance reports. The library reports a subscription's
 // lag once it has read from each of its partitions, so the lag of the subscription principals,
 // which reads nothing here, is the restore scenario's.
 func TestNotificationsReportsItsSignals(t *testing.T) {
 	n, edge, invitation := sendingScenario(t, defaults(t))
+	edge.identity.RefuseTokenOnce(organizationAccess)
 	edge.organizationAccess.FailOnce(invitation.id, organizationaccess.Failure{Status: http.StatusServiceUnavailable, Code: "unavailable"})
 	created := familyEvent(invitation.organization, &organization.OrganizationCreated{OrganizationId: invitation.organization})
 	createdType := string(proto.MessageName(created.message))
@@ -72,13 +99,19 @@ func TestNotificationsReportsItsSignals(t *testing.T) {
 		oldestReady:     0,
 		oldestUncertain: 0,
 		sendAttempts + `{outcome="ACCEPTED",smtp_phase="end-of-data"}`:                            1,
+		sendAttempts + `{outcome="UNCERTAIN",smtp_phase="end-of-data"}`:                           0,
+		sendAttempts + `{outcome="UNCERTAIN",smtp_phase="none"}`:                                  0,
 		acceptanceCount + `{event_type="` + invitationIssued + `"}`:                               1,
 		skippedEvents + `{event_type="` + createdType + `"}`:                                      1,
 		lookupsFailed + `{code="unavailable",neighbour="organization-access",status="503"}`:       1,
 		consumerLag + `{messaging_consumer_group_name="` + invitationsGroup + `"}`:                0,
 		jobDurationsCount + `{messaging_destination_name="send",messaging_river_job_kind="send"}`: 1,
+		tokenFailures + `{workload_token_target="organization-access"}`:                           1,
 	})
 	text := n.scrape(t)
+	for _, beyond := range beyondTheDesign(text) {
+		t.Errorf("the instance reports %s, which the design's table does not list", beyond)
+	}
 	for _, name := range alertSeries(t) {
 		if _, found := series(text, name); !found {
 			t.Errorf("an alert rule reads the series %s, which the instance does not report", name)
@@ -105,7 +138,8 @@ func TestTheAlertRulesFireOnWhatTheyName(t *testing.T) {
 //   - the oldest Ready notification delivery: send.paused holds an invitation, whose acceptance
 //     is staged an hour ago;
 //   - uncertain sends: the SMTP proxy withholds the final reply of three invitations in turn, and
-//     the series before them is held for an hour, and the series after them for half an hour;
+//     the count of uncertain send attempts before them is held for an hour, and the count after
+//     them for half an hour;
 //   - the consumer lag: Organization Access cannot answer the lookup of an invitation, so it and
 //     the invitation after it on the same partition wait.
 func TestTheAlertRulesFireOnTheSignalsOfAScenario(t *testing.T) {
@@ -125,7 +159,8 @@ func TestTheAlertRulesFireOnTheSignalsOfAScenario(t *testing.T) {
 	t.Run("NotificationsUncertainSendsRise", func(t *testing.T) {
 		s := defaults(t)
 		n, edge, invitation := sendingScenario(t, s)
-		uncertain := notificationDeliveries + `{state="UNCERTAIN"}`
+		labels := `outcome="UNCERTAIN",smtp_phase="end-of-data"`
+		uncertain := sendAttempts + "{" + labels + "}"
 		before := n.waitSeries(t, uncertain, func(float64) bool { return true })
 		for _, next := range []invited{invitation, invitation.to(), invitation.to()} {
 			edge.organizationAccess.Know(next.id, valid(next.address))
@@ -137,7 +172,7 @@ func TestTheAlertRulesFireOnTheSignalsOfAScenario(t *testing.T) {
 		after := n.waitSeries(t, uncertain, func(v float64) bool { return v >= before+3 })
 
 		firesOn(t, "NotificationsUncertainSendsRise", nil, "80m", []string{
-			instanceSeries(notificationDeliveries, `state="UNCERTAIN"`) + " " + fmt.Sprintf("%.0fx60 %.0fx30", before, after),
+			instanceSeries(sendAttempts, labels) + " " + fmt.Sprintf("%.0fx60 %.0fx30", before, after),
 		})
 	})
 
@@ -154,6 +189,23 @@ func TestTheAlertRulesFireOnTheSignalsOfAScenario(t *testing.T) {
 			instanceSeries(consumerLag, group+`,messaging_destination_name="organization-access.organization"`) + " " +
 				strconv.FormatFloat(lag, 'f', 0, 64) + "x30",
 		})
+	})
+}
+
+// The age of the oldest uncertain send is how long ago its final state was recorded (ticket T17).
+// The SMTP proxy withholds the final reply of an invitation, whose final state is then staged an
+// hour ago, and the instance reports an hour and the time since.
+func TestNotificationsReportsTheAgeOfTheOldestUncertainSend(t *testing.T) {
+	s := defaults(t)
+	n, _, invitation := sendingScenario(t, s)
+	env.smtpProxy.serveNext(t, smtpSession{withhold: withholdAndClose()})
+	issued := invitation.issued()
+	publish(t, issued)
+	holdsAttempt(t, n.recorded(t, n.notificationDeliveryOf(t, issued), 1), "UNCERTAIN", "end-of-data", 0, "UNCERTAIN")
+
+	settledAgo(t, s, n.notificationOf(t, issued), time.Hour)
+	n.waitSeries(t, oldestUncertain, func(v float64) bool {
+		return v >= time.Hour.Seconds() && v < (time.Hour+observeFor).Seconds()
 	})
 }
 
@@ -191,14 +243,12 @@ func TestOneTraceFollowsAnEventToItsSendJob(t *testing.T) {
 func TestALogLineRedactsWhatAnErrorFromOutsideCarries(t *testing.T) {
 	s := defaults(t)
 	n, _, invitation := sendingScenario(t, s)
-	admin(t, s.database(), `CREATE FUNCTION scenario_name_the_address() RETURNS trigger LANGUAGE plpgsql
-		AS $$ BEGIN RAISE EXCEPTION 'scenario: no notification delivery to %', NEW.address; END $$`)
-	admin(t, s.database(), `CREATE TRIGGER scenario_name_the_address BEFORE INSERT ON notification_delivery
-		FOR EACH ROW EXECUTE FUNCTION scenario_name_the_address()`)
+	accept := refuseAcceptance(t, s)
 
 	publish(t, invitation.issued())
 
 	line := n.waitLogged(t, "a record waits to be handed over again")
+	accept()
 	if text := fmt.Sprint(line["error"]); !strings.Contains(text, "scenario: no notification delivery to [redacted]") ||
 		strings.Contains(text, invitation.address) {
 		t.Errorf("the log line holds the error %q, want the address redacted", text)
@@ -272,7 +322,7 @@ func (n *instance) waitSeries(t *testing.T, key string, done func(float64) bool)
 	}, func(last float64) string { return fmt.Sprintf("the instance reports %s as %v", key, last) })
 }
 
-// splitSeries is the name of the series key and the labels in its braces.
+// splitSeries is the name of the series key and the labels in its braces, each as name="value".
 func splitSeries(key string) (string, []string) {
 	name, labels, braced := strings.Cut(strings.TrimSuffix(key, "}"), "{")
 	if !braced {
@@ -281,43 +331,113 @@ func splitSeries(key string) (string, []string) {
 	return name, strings.Split(labels, ",")
 }
 
-// series adds up the samples of the series name, in Prometheus's text format, whose labels hold
-// every one of labels, and reports whether there is any.
+// series adds up the samples of the series name, in Prometheus's text format, that have each of
+// labels, as name="value", and reports whether there is any.
 func series(text, name string, labels ...string) (float64, bool) {
 	total, found := 0.0, false
-	for _, line := range strings.Split(text, "\n") {
-		rest, ok := strings.CutPrefix(line, name)
-		if !ok || rest == "" || (rest[0] != '{' && rest[0] != ' ') {
-			continue
+	for _, s := range samplesOf(text) {
+		if s.name == name && s.has(labels) {
+			total, found = total+s.value, true
 		}
-		set, value, _ := strings.Cut(rest, "} ")
-		if !strings.HasPrefix(rest, "{") {
-			set, value = "", strings.TrimSpace(rest)
-		}
-		if !holdsLabels(set, labels) {
-			continue
-		}
-		fields := strings.Fields(value)
-		if len(fields) == 0 {
-			continue
-		}
-		v, err := strconv.ParseFloat(fields[0], 64)
-		if err != nil {
-			continue
-		}
-		total, found = total+v, true
 	}
 	return total, found
 }
 
-// holdsLabels reports whether the label set of a series holds each of labels.
-func holdsLabels(set string, labels []string) bool {
+// scraped is one sample of Prometheus's text format: the name of its series, its labels and its
+// value.
+type scraped struct {
+	name   string
+	labels map[string]string
+	value  float64
+}
+
+// samplesOf reads the samples of text, in Prometheus's text format, without its comments.
+func samplesOf(text string) []scraped {
+	var samples []scraped
+	for _, line := range strings.Split(text, "\n") {
+		if s, ok := sampleOf(line); ok {
+			samples = append(samples, s)
+		}
+	}
+	return samples
+}
+
+// sampleOf reads one line of Prometheus's text format: the name of a series, its labels in braces,
+// each name="value" with the escapes of a Go string, and its value. It reports false for a comment
+// and for a line that it cannot read.
+func sampleOf(line string) (scraped, bool) {
+	end := strings.IndexAny(line, "{ ")
+	if end <= 0 || line[0] == '#' {
+		return scraped{}, false
+	}
+	s, rest := scraped{name: line[:end], labels: map[string]string{}}, line[end:]
+	if rest[0] == '{' {
+		rest = rest[1:]
+		for !strings.HasPrefix(rest, "}") {
+			name, quoted, found := strings.Cut(rest, "=")
+			prefix, err := strconv.QuotedPrefix(quoted)
+			if !found || err != nil {
+				return scraped{}, false
+			}
+			value, err := strconv.Unquote(prefix)
+			if err != nil {
+				return scraped{}, false
+			}
+			s.labels[name] = value
+			rest = strings.TrimPrefix(quoted[len(prefix):], ",")
+		}
+		rest = rest[1:]
+	}
+	fields := strings.Fields(rest)
+	if len(fields) == 0 {
+		return scraped{}, false
+	}
+	value, err := strconv.ParseFloat(fields[0], 64)
+	if err != nil {
+		return scraped{}, false
+	}
+	s.value = value
+	return s, true
+}
+
+// has reports whether the sample has each of labels, given as name="value", with its value.
+func (s scraped) has(labels []string) bool {
 	for _, label := range labels {
-		if !strings.Contains(set+",", label+",") && !strings.Contains(set, "{"+label) {
+		name, quoted, _ := strings.Cut(label, "=")
+		value, err := strconv.Unquote(quoted)
+		if got, held := s.labels[name]; err != nil || !held || got != value {
 			return false
 		}
 	}
 	return true
+}
+
+// beyondTheDesign returns what the series of text, in Prometheus's text format, hold beyond the
+// design's table, in order: a series that the table does not list, and a label that the table does
+// not give a series.
+func beyondTheDesign(text string) []string {
+	var found []string
+	for _, s := range samplesOf(text) {
+		allowed, listed := designLabels[s.name]
+		bucket := false
+		for _, suffix := range []string{"_bucket", "_sum", "_count"} {
+			if family, cut := strings.CutSuffix(s.name, suffix); cut && !listed {
+				allowed, listed = designLabels[family]
+				bucket = listed && suffix == "_bucket"
+			}
+		}
+		if !listed {
+			found = append(found, "the series "+s.name+" with the labels "+strings.Join(slices.Sorted(maps.Keys(s.labels)), ", "))
+			continue
+		}
+		for label := range s.labels {
+			if !slices.Contains(allowed, label) && (label != "le" || !bucket) {
+				found = append(found, "the label "+label+" of "+s.name)
+			}
+		}
+	}
+	slices.Sort(found)
+	return slices.Compact(found)
 }
 
 // alertsDir is the directory of Notifications' alert rules, in the project (Notifications ADR

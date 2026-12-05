@@ -153,6 +153,7 @@ func messagesIn(t *testing.T, mailpit *testcontainers.DockerContainer, address s
 	for _, summary := range found.Messages {
 		var message mailMessage
 		mailpitRequestTo(t, mailpit, http.MethodGet, "/api/v1/message/"+url.PathEscape(summary.ID), nil, &message)
+		learnIdentifier("Message-ID", strings.Trim(message.MessageID, "<>"))
 		messages = append(messages, message)
 	}
 	return messages

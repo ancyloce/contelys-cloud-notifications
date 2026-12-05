@@ -32,7 +32,9 @@ type invited struct {
 // newInvitation is an invitation to a new organization, sent to a new address.
 func newInvitation() invited {
 	short := uuid.NewString()[:8]
-	return invited{organization: "org-" + short, id: "inv-" + uuid.NewString(), address: "invitee-" + short + "@example.test"}
+	i := invited{organization: "org-" + short, id: "inv-" + uuid.NewString(), address: "invitee-" + short + "@example.test"}
+	learnIdentifier("invitation identifier", i.id)
+	return i
 }
 
 // issued is a new InvitationIssued event of the invitation, as Organization Access's relay

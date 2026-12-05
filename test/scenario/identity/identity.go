@@ -1,7 +1,7 @@
 // Package identity is the scenarios' fake of Identity, on the server interface generated from
 // Identity's contract into gen/ (Notifications ADR 0002). It issues workload tokens, answers the
 // principal lookup from the principals a scenario gives it, serves an empty key set, and records
-// each request.
+// each request. It refuses a workload token for a target once when a scenario asks it to.
 package identity
 
 import (
@@ -27,11 +27,21 @@ type Fake struct {
 	requests   []Request
 	principals map[string]gen.FoundPrincipal
 	tokens     int
+	// refused are the targets whose next workload-token request the fake answers with 503.
+	refused map[string]bool
 }
 
 // New returns a fake that knows no principal.
 func New() *Fake {
-	return &Fake{principals: map[string]gen.FoundPrincipal{}}
+	return &Fake{principals: map[string]gen.FoundPrincipal{}, refused: map[string]bool{}}
+}
+
+// RefuseTokenOnce makes the fake answer the next workload-token request for target with 503, as an
+// Identity that cannot issue one for now.
+func (f *Fake) RefuseTokenOnce(target string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.refused[target] = true
 }
 
 // Handler serves the fake's operations at the paths of Identity's contract.
@@ -76,6 +86,16 @@ func (f *Fake) IssueWorkloadToken(w http.ResponseWriter, r *http.Request) {
 	}
 	caller, _, _ := r.BasicAuth()
 	f.mu.Lock()
+	if f.refused[request.Target] {
+		delete(f.refused, request.Target)
+		f.mu.Unlock()
+		w.Header().Set("Content-Type", "application/problem+json")
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"title": "scenario failure", "status": http.StatusServiceUnavailable, "code": "unavailable",
+		})
+		return
+	}
 	f.tokens++
 	tokenNumber := f.tokens
 	f.mu.Unlock()

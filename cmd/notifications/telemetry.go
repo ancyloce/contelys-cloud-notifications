@@ -55,14 +55,18 @@ func newSignals(logger *slog.Logger) (*signals, error) {
 	otel.SetErrorHandler(otel.ErrorHandlerFunc(func(err error) {
 		logger.Warn("the telemetry failed", "error", err)
 	}))
+	// The series carry the labels of the design's table and no others: no labels of the
+	// instrumentation scope, and no series target_info (design, section 10).
 	registry := prometheus.NewRegistry()
-	exporter, err := otelprometheus.New(otelprometheus.WithRegisterer(registry))
+	exporter, err := otelprometheus.New(otelprometheus.WithRegisterer(registry),
+		otelprometheus.WithoutScopeInfo(), otelprometheus.WithoutTargetInfo())
 	if err != nil {
 		return nil, err
 	}
 	provider := sdkmetric.NewMeterProvider(
 		sdkmetric.WithReader(exporter),
 		sdkmetric.WithResource(resource.NewSchemaless(attribute.String("service.name", slug))),
+		sdkmetric.WithView(designViews...),
 	)
 	otel.SetMeterProvider(provider)
 
@@ -95,7 +99,22 @@ func newSignals(logger *slog.Logger) (*signals, error) {
 		metric.WithDescription("The send attempts whose outcome was recorded, by outcome and the SMTP phase reached.")); err != nil {
 		return nil, err
 	}
+	// The series of uncertain send attempts exist from the start, at 0, so that the alert rule's
+	// increase counts an instance's first uncertain send too.
+	for _, phase := range notifications.UncertainPhases() {
+		s.sendAttempts.Add(context.Background(), 0, attemptLabels(notifications.OutcomeUncertain, phase))
+	}
 	return s, nil
+}
+
+// designViews keep the shared service library's series to the design's table, whose labels the
+// spec lists (design, section 10): they drop the series of its HTTP client, and every label of the
+// time of each job but its destination and its job's kind.
+var designViews = []sdkmetric.View{
+	sdkmetric.NewView(sdkmetric.Instrument{Name: "http.client.*"}, sdkmetric.Stream{Aggregation: sdkmetric.AggregationDrop{}}),
+	sdkmetric.NewView(sdkmetric.Instrument{Name: "messaging.process.duration"}, sdkmetric.Stream{
+		AttributeFilter: attribute.NewAllowKeysFilter("messaging.destination.name", "messaging.river.job.kind"),
+	}),
 }
 
 // skippedEvent counts an event that Notifications does not use, by its type.
@@ -128,19 +147,21 @@ func (s *signals) renderRefused(ctx context.Context, template string, reason tem
 	))
 }
 
-// noPhase labels a send attempt recorded without a phase: one that a stopped run left, whose phase
-// only that run knew.
-const noPhase = "none"
-
 // attemptRecorded counts a send attempt whose outcome was recorded, by its outcome and phase.
-func (s *signals) attemptRecorded(ctx context.Context, outcome notifications.Outcome, phase string) {
-	if phase == "" {
-		phase = noPhase
+func (s *signals) attemptRecorded(ctx context.Context, outcome notifications.Outcome, phase notifications.Phase) {
+	s.sendAttempts.Add(ctx, 1, attemptLabels(outcome, phase))
+}
+
+// noPhaseLabel labels the phase of a send attempt that a stopped run left, notifications.NoPhase.
+const noPhaseLabel = "none"
+
+// attemptLabels are the labels of a send attempt: its outcome and its SMTP phase.
+func attemptLabels(outcome notifications.Outcome, phase notifications.Phase) metric.AddOption {
+	label := string(phase)
+	if phase == notifications.NoPhase {
+		label = noPhaseLabel
 	}
-	s.sendAttempts.Add(ctx, 1, metric.WithAttributes(
-		attribute.String("outcome", string(outcome)),
-		attribute.String("smtp.phase", phase),
-	))
+	return metric.WithAttributes(attribute.String("outcome", string(outcome)), attribute.String("smtp.phase", label))
 }
 
 // backlogTimeout bounds the reading of the ledger's backlog for one scrape.
@@ -148,8 +169,8 @@ const backlogTimeout = 2 * time.Second
 
 // observe reports what the ledger holds at each scrape: the notification deliveries in each state,
 // also in a state that none is in, the age of the oldest Ready one, and how long the oldest
-// Uncertain one has been uncertain. Every instance reports the same values, read from the one
-// database. A scrape while the ledger cannot be read reports none of them.
+// Uncertain one has been uncertain. Every instance reads them from the one database, so an alert
+// rule takes the largest. A scrape while the ledger cannot be read reports none of them.
 func (s *signals) observe(ledger *postgres.Ledger) error {
 	notificationDeliveries, err := s.meter.Int64ObservableGauge("notifications.deliveries", metric.WithUnit("{notification_delivery}"),
 		metric.WithDescription("The notification deliveries, by state."))
@@ -169,7 +190,7 @@ func (s *signals) observe(ledger *postgres.Ledger) error {
 	_, err = s.meter.RegisterCallback(func(ctx context.Context, o metric.Observer) error {
 		ctx, cancel := context.WithTimeout(ctx, backlogTimeout)
 		defer cancel()
-		held, err := ledger.Backlog(ctx)
+		held, err := ledger.Backlog(ctx, time.Now())
 		if err != nil {
 			return err
 		}

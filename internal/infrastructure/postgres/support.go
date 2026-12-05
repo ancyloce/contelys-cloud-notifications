@@ -120,7 +120,7 @@ func sendAttempt(a gen.SupportSendAttemptsRow) support.SendAttempt {
 		attempt.Outcome = notifications.Outcome(*a.Outcome)
 	}
 	if a.SmtpPhase != nil {
-		attempt.Phase = *a.SmtpPhase
+		attempt.Phase = notifications.Phase(*a.SmtpPhase)
 	}
 	if a.ReplyCode != nil {
 		attempt.ReplyCode = int(*a.ReplyCode)

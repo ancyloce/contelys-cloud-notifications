@@ -147,11 +147,50 @@ const (
 	OutcomeUncertain Outcome = "UNCERTAIN"
 )
 
+// Phase is the SMTP phase that a send attempt reached. The mail module alone tells which one, and
+// a send attempt that a stopped run abandoned reached none that anyone knows.
+type Phase string
+
+// The SMTP phases that a send attempt records as the one it reached.
+const (
+	// NoPhase is the phase of a send attempt that a stopped run abandoned: only that run knew how
+	// far it got.
+	NoPhase Phase = ""
+	// PhaseMessage is the composing of the message, which no mail server saw when it failed.
+	PhaseMessage Phase = "message"
+	// PhaseConnect is the connection, with its TLS and the mail server's greeting, and the check of
+	// the connection before the envelope.
+	PhaseConnect Phase = "connect"
+	// PhaseAuth is the AUTH after TLS, whose refusal is temporary whatever its reply (design,
+	// section 05): the credential is the configuration's fault, and the message never reached the
+	// server.
+	PhaseAuth Phase = "auth"
+	// PhaseMail is the MAIL FROM of the envelope's sender.
+	PhaseMail Phase = "mail"
+	// PhaseRcpt is the RCPT TO of the envelope's recipient.
+	PhaseRcpt Phase = "rcpt"
+	// PhaseData is the DATA command, before the content.
+	PhaseData Phase = "data"
+	// PhaseContent is the writing of the content, before its final dot.
+	PhaseContent Phase = "content"
+	// PhaseEndOfData is the final reply after the content, which alone decides acceptance.
+	PhaseEndOfData Phase = "end-of-data"
+	// PhaseReset is the RSET after an acceptance.
+	PhaseReset Phase = "reset"
+)
+
+// UncertainPhases are the phases at which a send attempt can be uncertain: the final reply after
+// the content, which the mail module waited for in vain, and no phase, for a send attempt that a
+// stopped run abandoned.
+func UncertainPhases() []Phase {
+	return []Phase{PhaseEndOfData, NoPhase}
+}
+
 // Submission is the evidence of one send attempt: its outcome, the SMTP phase it reached, the
 // reply code and text it received, if any, and the Message-ID of the message.
 type Submission struct {
 	Outcome   Outcome
-	Phase     string
+	Phase     Phase
 	ReplyCode int
 	ReplyText string
 	MessageID string

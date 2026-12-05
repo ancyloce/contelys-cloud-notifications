@@ -5,6 +5,7 @@ package contract
 import (
 	"archive/tar"
 	"bytes"
+	"encoding/json"
 	"errors"
 	"io"
 	"io/fs"
@@ -37,18 +38,33 @@ type baseline struct {
 	dir     string
 }
 
-// baselines are the versions of the shared contracts that Notifications stays compatible with (ADR
-// 0032, ADR 0057): the contracts module that go.mod requires, from which the clients and the event
-// types under gen/ are generated; the contracts as they are in contracts/; the previous released
-// contracts; and the contracts of the latest product version. A baseline that does not exist yet
-// is left out, and the test says so.
-func baselines(t *testing.T) []baseline {
+// neighbour is a deployable whose contracts Notifications reads, by its name in the manifest.
+type neighbour string
+
+// The neighbours whose contracts Notifications reads.
+const (
+	identity           neighbour = "identity"
+	organizationAccess neighbour = "organization-access"
+)
+
+// path is where the parent repository mounts the neighbour's repository.
+func (n neighbour) path() string {
+	return "services/" + string(n)
+}
+
+// baselines are the versions of the shared contracts against which Notifications checks what it
+// reads of neighbour, whose version it stays compatible with (ADR 0032, ADR 0057): the contracts
+// module that go.mod requires, from which the clients and the event types under gen/ are
+// generated; the contracts as they are in contracts/; the contracts that the neighbour's previous
+// released version requires; and those that its version in the latest product version requires. A
+// baseline that does not exist yet is left out, and the test says so.
+func baselines(t *testing.T, neighbour neighbour) []baseline {
 	t.Helper()
 	all := []baseline{required(t), current(t)}
-	if previous, found := previousRelease(t); found {
+	if previous, found := previousRelease(t, neighbour); found {
 		all = append(all, previous)
 	}
-	if product, found := latestProductVersion(t); found {
+	if product, found := latestProductVersion(t, neighbour); found {
 		all = append(all, product)
 	}
 	return all
@@ -86,73 +102,120 @@ func current(t *testing.T) baseline {
 // release is the form of a version tag of the shared contracts.
 var release = regexp.MustCompile(`^v[0-9]+\.[0-9]+\.[0-9]+$`)
 
-// previousRelease is the baseline of the previous released contracts: the highest version tag
-// before the revision in contracts/, as Identity's contract tests find it. A tag on the revision
-// itself counts only while contracts/ holds changes that are not committed, because then the
-// revision is the release that those changes follow.
-func previousRelease(t *testing.T) (baseline, bool) {
+// previousRelease is the baseline of the contracts that the neighbour's previous released version
+// requires: the version of its highest version tag at or before the revision that the parent
+// repository records for it. That release runs until the neighbour releases again (ADR 0032).
+func previousRelease(t *testing.T, n neighbour) (baseline, bool) {
 	t.Helper()
-	dir := filepath.Join(parent, "contracts")
+	dir := filepath.Join(parent, n.path())
 	if shallow := git(t, dir, "rev-parse", "--is-shallow-repository"); shallow == "true" {
-		t.Fatal("the contracts are a shallow clone: their history and their tags are needed to find the previous release")
+		t.Fatalf("%s is a shallow clone: its history and its tags are needed to find its previous release", n)
 	}
-	arguments := []string{"for-each-ref", "--sort=-version:refname", "--format=%(refname:short)", "--merged", "HEAD"}
-	if git(t, dir, "status", "--porcelain", "--", "openapi", "events") == "" {
-		arguments = append(arguments, "--no-contains", "HEAD")
-	}
-	for _, tag := range strings.Fields(git(t, dir, append(arguments, "refs/tags/v*")...)) {
+	pointer := git(t, parent, "rev-parse", "HEAD:"+n.path())
+	tags := git(t, dir, "for-each-ref", "--sort=-version:refname", "--format=%(refname:short)", "--merged", pointer, "refs/tags/v*")
+	for _, tag := range strings.Fields(tags) {
 		if release.MatchString(tag) {
-			return archived(t, "the previous released contracts, "+tag, dir, tag), true
+			version := contractsRequiredBy(t, n, tag)
+			name := "the contracts that " + string(n) + "'s previous released version, " + tag + ", requires, " + version
+			return archived(t, name, filepath.Join(parent, "contracts"), version), true
 		}
 	}
-	t.Log("no released contracts precede the revision in contracts/, so that baseline is left out")
+	t.Logf("%s has no released version at or before the revision that the parent repository records, so that baseline is left out", n)
 	return baseline{}, false
 }
 
-// latestProductVersion is the baseline of the contracts in the latest product version: the version
-// of the contracts that the version manifest of the newest tag product/… of the parent repository
-// names (ADR 0057).
-func latestProductVersion(t *testing.T) (baseline, bool) {
+// latestProductVersion is the baseline of the contracts that the neighbour's version in the latest
+// product version requires: the version that the version manifest of the newest tag product/… of
+// the parent repository names for the neighbour (ADR 0057).
+func latestProductVersion(t *testing.T, n neighbour) (baseline, bool) {
 	t.Helper()
 	if shallow := git(t, parent, "rev-parse", "--is-shallow-repository"); shallow == "true" {
 		t.Fatal("the parent repository is a shallow clone: its tags are needed to find the latest product version")
 	}
-	tags := strings.Fields(git(t, parent, "for-each-ref", "--sort=-version:refname", "--format=%(refname:short)", "refs/tags/product/*"))
-	if len(tags) == 0 {
+	products := strings.Fields(git(t, parent, "for-each-ref", "--sort=-version:refname", "--format=%(refname:short)", "refs/tags/product/*"))
+	if len(products) == 0 {
 		t.Log("the parent repository has no product version yet, so that baseline is left out")
 		return baseline{}, false
 	}
-	tag, err := contractsOf([]byte(git(t, parent, "show", tags[0]+":version-manifest.yaml")))
+	tag, err := versionOf([]byte(git(t, parent, "show", products[0]+":version-manifest.yaml")), n)
 	if err != nil {
-		t.Fatalf("the version manifest of %s: %v", tags[0], err)
+		t.Fatalf("the version manifest of %s: %v", products[0], err)
 	}
 	if tag == "" {
-		t.Logf("the version manifest of %s names no version of the contracts, so that baseline is left out", tags[0])
+		t.Logf("the version manifest of %s names no version of %s, so that baseline is left out", products[0], n)
 		return baseline{}, false
 	}
-	name := "the contracts of the latest product version, " + tags[0] + ", " + tag
-	return archived(t, name, filepath.Join(parent, "contracts"), tag), true
+	version := contractsRequiredBy(t, n, tag)
+	name := "the contracts that " + string(n) + "'s version in the latest product version, " + products[0] + ", " + tag + ", requires, " + version
+	return archived(t, name, filepath.Join(parent, "contracts"), version), true
 }
 
-// contractsOf returns the version tag of the shared contracts that a version manifest names, or ""
-// when it names none yet.
-func contractsOf(manifest []byte) (string, error) {
+// versionOf returns the version of the neighbour that a version manifest names, as a version tag of
+// the neighbour's repository, or "" when it names none yet.
+func versionOf(manifest []byte, n neighbour) (string, error) {
 	var named struct {
-		Contracts string `yaml:"contracts"`
+		Deployables map[string]struct {
+			Version string `yaml:"version"`
+		} `yaml:"deployables"`
 	}
 	if err := yaml.Unmarshal(manifest, &named); err != nil {
 		return "", err
 	}
-	if named.Contracts == "" {
+	version := named.Deployables[string(n)].Version
+	if version == "" {
 		return "", nil
 	}
-	return "v" + strings.TrimPrefix(named.Contracts, "v"), nil
+	return "v" + strings.TrimPrefix(version, "v"), nil
+}
+
+// contractsRequiredBy is the version of the contracts module that the neighbour's go.mod requires
+// at its version tag: the contracts that it was built with, whose contract it serves and whose
+// event schemas it publishes. A released version requires a released version of the contracts.
+func contractsRequiredBy(t *testing.T, n neighbour, tag string) string {
+	t.Helper()
+	goMod := filepath.Join(t.TempDir(), "go.mod")
+	if err := os.WriteFile(goMod, []byte(git(t, filepath.Join(parent, n.path()), "show", tag+":go.mod")+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	command := exec.Command("go", "mod", "edit", "-json", goMod)
+	var failure bytes.Buffer
+	command.Stderr = &failure
+	output, err := command.Output()
+	if err != nil {
+		t.Fatalf("go mod edit -json of %s's go.mod at %s: %v\n%s", n, tag, err, failure.String())
+	}
+	var parsed struct {
+		Require []struct{ Path, Version string }
+		Replace []struct{ Old struct{ Path string } }
+	}
+	if err := json.Unmarshal(output, &parsed); err != nil {
+		t.Fatal(err)
+	}
+	for _, replace := range parsed.Replace {
+		if replace.Old.Path == contractsModule {
+			t.Fatalf("%s at %s replaces %s, so the contracts that it was built with are unknown", n, tag, contractsModule)
+		}
+	}
+	for _, require := range parsed.Require {
+		if require.Path != contractsModule {
+			continue
+		}
+		if !release.MatchString(require.Version) {
+			t.Fatalf("%s at %s requires %s %s, which is no released version of the contracts", n, tag, contractsModule, require.Version)
+		}
+		return require.Version
+	}
+	t.Fatalf("%s at %s does not require %s", n, tag, contractsModule)
+	return ""
 }
 
 // archived is the baseline name of the contracts in dir at tag: their openapi/ and events/ trees,
 // written into a temporary directory.
 func archived(t *testing.T, name, dir, tag string) baseline {
 	t.Helper()
+	if shallow := git(t, dir, "rev-parse", "--is-shallow-repository"); shallow == "true" {
+		t.Fatalf("%s is a shallow clone: its tags are needed to read the contracts at %s", dir, tag)
+	}
 	command := exec.Command("git", "-C", dir, "archive", "--format=tar", tag, "openapi", "events")
 	var failure bytes.Buffer
 	command.Stderr = &failure

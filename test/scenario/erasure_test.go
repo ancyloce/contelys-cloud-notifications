@@ -22,7 +22,9 @@ const (
 
 // newPrincipal is the identifier of a new principal.
 func newPrincipal() string {
-	return "principal-" + uuid.NewString()
+	principal := "principal-" + uuid.NewString()
+	learnIdentifier("principal identifier", principal)
+	return principal
 }
 
 // principalEvent is an event of the principal family about the principal, as Identity's relay

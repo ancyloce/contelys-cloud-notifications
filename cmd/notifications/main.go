@@ -158,7 +158,11 @@ func serve(ctx context.Context, args []string, out io.Writer) int {
 		logger.Error("the installation's certificate authority cannot be read", "error", err)
 		return 1
 	}
-	brokersTLS, edgeTransport := kafkaTLS(s, authority), clients.Transport(authority)
+	setup, err := setUpNeighbours(s, authority)
+	if err != nil {
+		logger.Error("a neighbour cannot be configured", "error", err)
+		return 1
+	}
 	if s.Telemetry.CollectorURL != "" {
 		exporter, err := collector(ctx, s.Telemetry.CollectorURL, authority)
 		if err != nil {
@@ -196,7 +200,7 @@ func serve(ctx context.Context, args []string, out io.Writer) int {
 	}
 	var consumerAndJobs *consumerAndJobs
 	if templatesErr == nil {
-		if consumerAndJobs, err = newConsumerAndJobs(logger, store, pool, ledger, catalogue, signals, brokersTLS, edgeTransport); err != nil {
+		if consumerAndJobs, err = newConsumerAndJobs(logger, store, pool, ledger, catalogue, signals, setup); err != nil {
 			logger.Error("the consumer and the send jobs cannot be configured", "error", err)
 			return 1
 		}
@@ -207,7 +211,7 @@ func serve(ctx context.Context, args []string, out io.Writer) int {
 		{Name: "migrations", Required: true, Run: ledger.Migrated},
 		{Name: "templates", Required: true, Run: func(context.Context) error { return templatesErr }},
 	}
-	neighbours, err := neighbourSignals(ctx, logger, s, brokersTLS, edgeTransport)
+	neighbours, err := neighbourSignals(ctx, logger, setup, s)
 	if err != nil {
 		logger.Error("a neighbour cannot be configured", "error", err)
 		return 1
@@ -239,25 +243,44 @@ func serve(ctx context.Context, args []string, out io.Writer) int {
 	return code
 }
 
-// kafkaTLS is the TLS of the connections to Kafka: nil without kafka.tls, and otherwise TLS that
-// verifies each broker against authority, the installation's (ADR 0039).
-func kafkaTLS(s settings, authority *x509.CertPool) *tls.Config {
-	if !s.Kafka.TLS {
-		return nil
-	}
-	return clients.TLSConfig(authority)
+// neighbourSetup is how an instance reaches its neighbours, read from the configuration once at
+// start. It opens no connection: each client that it serves opens its own.
+type neighbourSetup struct {
+	// brokersTLS is the TLS of the connections to Kafka, nil without kafka.tls.
+	brokersTLS *tls.Config
+	// edgeTransport reaches Edge's internal listener, through which the neighbours answer.
+	edgeTransport http.RoundTripper
+	// mailServer is the configured mail server, nil while email.enabled is false.
+	mailServer *mail.Server
 }
 
-// neighbourSignals are the readiness signals of Kafka, reached with brokersTLS, Identity, reached
-// through Edge's internal listener with edgeTransport, and the mail server, which never take the
-// instance out of routing, and the warning of plain SMTP.
-func neighbourSignals(ctx context.Context, logger *slog.Logger, s settings, brokersTLS *tls.Config, edgeTransport http.RoundTripper) ([]health.Check, error) {
-	brokers, err := kafka.Open(s.Kafka.Brokers, brokersTLS)
+// setUpNeighbours returns how the instance reaches its neighbours under s. The installation's
+// certificate authority verifies each broker and Edge's internal listener (ADR 0039).
+func setUpNeighbours(s settings, authority *x509.CertPool) (neighbourSetup, error) {
+	setup := neighbourSetup{edgeTransport: clients.Transport(authority)}
+	if s.Kafka.TLS {
+		setup.brokersTLS = clients.TLSConfig(authority)
+	}
+	if s.emailEnabled() {
+		server, err := mailServer(s)
+		if err != nil {
+			return neighbourSetup{}, err
+		}
+		setup.mailServer = &server
+	}
+	return setup, nil
+}
+
+// neighbourSignals are the readiness signals of Kafka, of Identity, reached through Edge's internal
+// listener, and of the mail server, which never take the instance out of routing, and the warning
+// of plain SMTP.
+func neighbourSignals(ctx context.Context, logger *slog.Logger, setup neighbourSetup, s settings) ([]health.Check, error) {
+	brokers, err := kafka.Open(s.Kafka.Brokers, setup.brokersTLS)
 	if err != nil {
 		return nil, err
 	}
 	context.AfterFunc(ctx, brokers.Close)
-	identityClient, err := identity.New(s.Internal.URL, edgeTransport)
+	identityClient, err := identity.New(s.Internal.URL, setup.edgeTransport)
 	if err != nil {
 		return nil, err
 	}
@@ -265,12 +288,9 @@ func neighbourSignals(ctx context.Context, logger *slog.Logger, s settings, brok
 		{Name: "kafka", Run: watch(ctx, brokers.Reachable)},
 		{Name: "identity", Run: watch(ctx, identityClient.Reachable)},
 	}
-	if !s.emailEnabled() {
+	server := setup.mailServer
+	if server == nil {
 		return checks, nil
-	}
-	server, err := mailServer(s)
-	if err != nil {
-		return nil, err
 	}
 	checks = append(checks,
 		health.Check{Name: "mail", Run: watch(ctx, server.Reachable)},

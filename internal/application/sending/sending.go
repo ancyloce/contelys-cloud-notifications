@@ -107,8 +107,8 @@ type Signals struct {
 	// RenderRefused counts a refused render by its template and reason.
 	RenderRefused func(ctx context.Context, template string, reason templates.RefusalReason)
 	// AttemptRecorded counts a send attempt whose outcome a run recorded, by the outcome and the
-	// SMTP phase that it reached, which is empty for an attempt that a stopped run left.
-	AttemptRecorded func(ctx context.Context, outcome notifications.Outcome, phase string)
+	// SMTP phase that it reached, notifications.NoPhase for an attempt that a stopped run left.
+	AttemptRecorded func(ctx context.Context, outcome notifications.Outcome, phase notifications.Phase)
 }
 
 // Service sends notification deliveries.
@@ -204,7 +204,7 @@ func (s *Service) rescue(ctx context.Context, d notifications.NotificationDelive
 	if !notifications.Abandoned(open.StartedAt, now, settings.SendDeadline) {
 		return nil
 	}
-	submission := notifications.Submission{Outcome: notifications.OutcomeUncertain, MessageID: open.MessageID}
+	submission := notifications.Submission{Outcome: notifications.OutcomeUncertain, Phase: notifications.NoPhase, MessageID: open.MessageID}
 	state, wait := notifications.After(submission.Outcome, open.Number, settings.Backoff)
 	_, err := s.record(ctx, d.ID, open.Number, submission, state, wait)
 	return err
@@ -253,7 +253,7 @@ func (s *Service) record(ctx context.Context, notificationDelivery string, attem
 			if stored != "" {
 				s.signals.AttemptRecorded(ctx, submission.Outcome, submission.Phase)
 				s.logger.InfoContext(ctx, "a send attempt was recorded", "notification_delivery", notificationDelivery,
-					"attempt", attempt, "outcome", string(submission.Outcome), "smtp_phase", submission.Phase,
+					"attempt", attempt, "outcome", string(submission.Outcome), "smtp_phase", string(submission.Phase),
 					"reply_code", submission.ReplyCode, "message_id", submission.MessageID, "state", string(stored),
 					"wait", wait.String())
 			}

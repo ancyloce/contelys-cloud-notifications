@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"crypto/tls"
 	"log/slog"
 	"net/http"
 	"strings"
@@ -65,10 +64,9 @@ func sendTiming(deadline time.Duration) (timeout, rescueAfter time.Duration) {
 }
 
 // newConsumerAndJobs builds the consumers, the send jobs and the periodic jobs over the ledger,
-// with the clients of the neighbours that they ask through Edge's internal listener with
-// edgeTransport, and reports what they do through signals. The consumers reach Kafka with
-// brokersTLS, or without TLS when it is nil.
-func newConsumerAndJobs(logger *slog.Logger, store *config.Store[settings], pool *pgxpool.Pool, ledger *postgres.Ledger, catalogue *templates.Catalogue, signals *signals, brokersTLS *tls.Config, edgeTransport http.RoundTripper) (*consumerAndJobs, error) {
+// with the clients of the neighbours that they reach as setup says, and reports what they do
+// through signals.
+func newConsumerAndJobs(logger *slog.Logger, store *config.Store[settings], pool *pgxpool.Pool, ledger *postgres.Ledger, catalogue *templates.Catalogue, signals *signals, setup neighbourSetup) (*consumerAndJobs, error) {
 	s := store.Current().Values
 	lookupFailed := func(ctx context.Context, status int, code string) {
 		signals.lookupFailed(ctx, organizationaccess.Slug, status, code)
@@ -76,7 +74,7 @@ func newConsumerAndJobs(logger *slog.Logger, store *config.Store[settings], pool
 	}
 	holder, err := tokens.NewHolder(tokens.HolderOptions{
 		WorkloadTokens: strings.TrimSuffix(s.Internal.URL, "/") + "/identity/internal/v1/workload-tokens",
-		Client:         &http.Client{Transport: edgeTransport, Timeout: tokenTimeout},
+		Client:         &http.Client{Transport: setup.edgeTransport, Timeout: tokenTimeout},
 		Deployable:     slug,
 		SecretFile:     s.Internal.SecretFile,
 		Logger:         logger,
@@ -84,19 +82,15 @@ func newConsumerAndJobs(logger *slog.Logger, store *config.Store[settings], pool
 	if err != nil {
 		return nil, err
 	}
-	invitations, err := organizationaccess.New(s.Internal.URL, holder.Transport(organizationaccess.Slug, edgeTransport), lookupFailed)
+	invitations, err := organizationaccess.New(s.Internal.URL, holder.Transport(organizationaccess.Slug, setup.edgeTransport), lookupFailed)
 	if err != nil {
 		return nil, err
 	}
 
 	var mailer sending.Mailer
 	var deadline time.Duration
-	if s.emailEnabled() {
-		server, err := mailServer(s)
-		if err != nil {
-			return nil, err
-		}
-		mailer, deadline = server, server.Deadline()
+	if server := setup.mailServer; server != nil {
+		mailer, deadline = *server, server.Deadline()
 	}
 	sender := sending.New(ledger, invitations, mailer, catalogue, func() sending.Settings {
 		v := store.Current().Values
@@ -139,7 +133,7 @@ func newConsumerAndJobs(logger *slog.Logger, store *config.Store[settings], pool
 	}
 	invitationsConsumer, err := inbox.New(pool, inbox.Options{
 		Subscriber: slug, Subscription: consumers.InvitationsSubscription, Topic: consumers.OrganizationTopic,
-		Brokers: s.Kafka.Brokers, TLS: brokersTLS, Backoff: consumerBackoff, Logger: logger,
+		Brokers: s.Kafka.Brokers, TLS: setup.brokersTLS, Backoff: consumerBackoff, Logger: logger,
 	}, invitationsHandler.Handle)
 	if err != nil {
 		return nil, err
@@ -152,7 +146,7 @@ func newConsumerAndJobs(logger *slog.Logger, store *config.Store[settings], pool
 	}
 	principalsConsumer, err := inbox.New(pool, inbox.Options{
 		Subscriber: slug, Subscription: consumers.PrincipalsSubscription, Topic: consumers.PrincipalTopic,
-		Brokers: s.Kafka.Brokers, TLS: brokersTLS, Backoff: consumerBackoff, KeepPosition: true, Logger: logger,
+		Brokers: s.Kafka.Brokers, TLS: setup.brokersTLS, Backoff: consumerBackoff, KeepPosition: true, Logger: logger,
 	}, principalsHandler.Handle)
 	if err != nil {
 		return nil, err

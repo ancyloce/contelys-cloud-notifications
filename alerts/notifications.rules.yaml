@@ -21,15 +21,16 @@ groups:
             taken off the queue to clear it.
 
       # An uncertain send may have reached its recipient or not, and is never sent again (design
-      # section 06). Every instance reports the same number, read from the database, so the rule takes
-      # the largest rise over the last hour. delta extrapolates to the edges of its window, which
-      # makes a rise of 2 a little more than 2, so the threshold is a whole 3. A late reply that
-      # settles an uncertain send, and retention's deletion of an old one, lower the number within
-      # the same hour, and so hide as many new ones. The counter of send attempts by outcome would
-      # not, but a rate over it misses the first send attempt of each series that an instance
-      # creates.
+      # section 06). Each instance counts the send attempts that it records uncertain, so the rule
+      # adds up the rise of every instance's count over the last hour, which increase carries over a
+      # restart. Neither a late reply that settles an uncertain send nor retention lowers a count.
+      # What notifications recover marks uncertain after a restore, while sending is paused, the
+      # operator's command records and no instance counts. Each instance reports its counts of
+      # uncertain send attempts from its start, at 0, so its first uncertain send rises them too.
+      # increase extrapolates to the edges of its window, which makes a rise of 2 a little more than
+      # 2, so the threshold is a whole 3.
       - alert: NotificationsUncertainSendsRise
-        expr: max(delta(notifications_deliveries{state="UNCERTAIN"}[1h])) >= 3
+        expr: sum(increase(notifications_send_attempts_total{outcome="UNCERTAIN"}[1h])) >= 3
         annotations:
           summary: At least 3 sends became uncertain within an hour.
           description: >-
