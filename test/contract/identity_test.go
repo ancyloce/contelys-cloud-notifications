@@ -1,50 +1,133 @@
 //go:build contract
 
 // Package contract holds Notifications' fast checks against the shared contracts (Notifications
-// ADR 0002): each call that it makes, and each producer's events, against the contracts module at
-// the version that go.mod requires, from which the clients are generated, and against the
-// contracts as they are in contracts/, which only this target reads. Ticket T18 adds the
-// neighbours' previous released version and the latest product version (ADR 0057).
+// ADR 0002): each call that it makes, and each producer's event that it reads, against every
+// baseline of the contracts (ADR 0057), which only this target reads.
 package contract
 
 import (
 	"io/fs"
 	"os"
+	"slices"
 	"testing"
 
 	"go.yaml.in/yaml/v3"
-
-	contracts "github.com/ancyloce/contelys-cloud-contracts"
 )
 
 // mounted is the shared contracts' directory, mounted beside Notifications in the parent
-// repository.
-var mounted = os.DirFS("../../../../contracts")
+// repository. The access files are read from it alone: an access file grants what Identity issues
+// now, and the contracts module embeds none.
+var mounted = os.DirFS(parent + "/contracts")
 
-// openAPISources are the copies of the OpenAPI contracts that each check of a call reads: the
-// contracts module at the version that go.mod requires, from which the clients under gen/ are
-// generated, and contracts/. The access files are read from contracts/ alone, because the module
-// embeds only the OpenAPI contracts.
-var openAPISources = []struct {
-	name  string
-	files fs.FS
-}{
-	{"required by go.mod", contracts.OpenAPI},
-	{"mounted in contracts", mounted},
+// identityContract is Identity's OpenAPI contract, as Notifications reads it: each operation by
+// path and method, and the schemas.
+type identityContract struct {
+	Paths map[string]map[string]struct {
+		OperationID string           `yaml:"operationId"`
+		Security    []map[string]any `yaml:"security"`
+		RequestBody struct {
+			Content map[string]struct {
+				Schema struct {
+					Ref string `yaml:"$ref"`
+				} `yaml:"schema"`
+			} `yaml:"content"`
+		} `yaml:"requestBody"`
+		Responses map[string]struct {
+			Content map[string]struct {
+				Schema struct {
+					Ref string `yaml:"$ref"`
+				} `yaml:"schema"`
+			} `yaml:"content"`
+		} `yaml:"responses"`
+	} `yaml:"paths"`
+	Components struct {
+		Schemas map[string]struct {
+			Required   []string `yaml:"required"`
+			Properties map[string]struct {
+				Type   string `yaml:"type"`
+				Format string `yaml:"format"`
+			} `yaml:"properties"`
+		} `yaml:"schemas"`
+	} `yaml:"components"`
+}
+
+// schemaOf is the name of the schema that ref names under components.
+func schemaOf(ref string) string {
+	const prefix = "#/components/schemas/"
+	if len(ref) <= len(prefix) || ref[:len(prefix)] != prefix {
+		return ""
+	}
+	return ref[len(prefix):]
+}
+
+// Notifications requests its workload tokens through the shared service library, which posts the
+// one field target with HTTP Basic and reads the two fields token and expiresAt of the answer.
+// Every baseline of Identity's contract gives issueWorkloadToken so.
+func TestTheWorkloadTokenRequestIsWhatEveryBaselineGives(t *testing.T) {
+	for _, b := range baselines(t) {
+		t.Run(b.name, func(t *testing.T) {
+			var contract identityContract
+			read(t, b.openapi, "openapi/identity/openapi.yaml", &contract)
+			issue, ok := contract.Paths["/internal/v1/workload-tokens"]["post"]
+			if !ok || issue.OperationID != "issueWorkloadToken" {
+				t.Fatal("Identity's contract has no issueWorkloadToken at POST /internal/v1/workload-tokens")
+			}
+			if len(issue.Security) != 1 || issue.Security[0]["deployableSecret"] == nil {
+				t.Errorf("issueWorkloadToken asks for %v, want the deployable's secret", issue.Security)
+			}
+			request := contract.Components.Schemas[schemaOf(issue.RequestBody.Content["application/json"].Schema.Ref)]
+			if _, named := request.Properties["target"]; !named || !slices.Contains(request.Required, "target") {
+				t.Errorf("the request of issueWorkloadToken does not require target: %v", request.Required)
+			}
+			answer := contract.Components.Schemas[schemaOf(issue.Responses["200"].Content["application/json"].Schema.Ref)]
+			for _, field := range []string{"token", "expiresAt"} {
+				if !slices.Contains(answer.Required, field) {
+					t.Errorf("the answer of issueWorkloadToken does not require %s: %v", field, answer.Required)
+				}
+			}
+			if token := answer.Properties["token"]; token.Type != "string" {
+				t.Errorf("token in the answer of issueWorkloadToken is of type %q, and the library reads a string", token.Type)
+			}
+			if expires := answer.Properties["expiresAt"]; expires.Type != "string" || expires.Format != "date-time" {
+				t.Errorf("expiresAt in the answer of issueWorkloadToken is %q %q, and the library reads a date-time", expires.Type, expires.Format)
+			}
+		})
+	}
+}
+
+// Notifications calls lookUpPrincipals with a workload token, which Identity issues only as its
+// access file permits. The fields of the answer that Notifications reads join with ticket T07,
+// which makes the first call.
+func TestThePrincipalLookupIsOpenToNotifications(t *testing.T) {
+	var access struct {
+		Operations map[string][]string `yaml:"operations"`
+	}
+	read(t, mounted, "access/identity.yaml", &access)
+	if !slices.Contains(access.Operations["lookUpPrincipals"], "notifications") {
+		t.Errorf("Identity's access file lists %v for lookUpPrincipals, without notifications", access.Operations["lookUpPrincipals"])
+	}
+	for _, b := range baselines(t) {
+		t.Run(b.name, func(t *testing.T) {
+			var contract identityContract
+			read(t, b.openapi, "openapi/identity/openapi.yaml", &contract)
+			lookup, ok := contract.Paths["/internal/v1/principal-lookups"]["post"]
+			if !ok || lookup.OperationID != "lookUpPrincipals" {
+				t.Fatal("Identity's contract has no lookUpPrincipals at POST /internal/v1/principal-lookups")
+			}
+			if len(lookup.Security) != 1 || lookup.Security[0]["workloadToken"] == nil {
+				t.Errorf("lookUpPrincipals asks for %v, want a workload token", lookup.Security)
+			}
+		})
+	}
 }
 
 // Notifications' readiness signal of Identity reads the key set with no token, through Edge's
 // internal listener.
 func TestTheKeySetThatTheIdentitySignalReadsNeedsNoToken(t *testing.T) {
-	for _, source := range openAPISources {
-		t.Run(source.name, func(t *testing.T) {
-			var contract struct {
-				Paths map[string]map[string]struct {
-					OperationID string           `yaml:"operationId"`
-					Security    []map[string]any `yaml:"security"`
-				} `yaml:"paths"`
-			}
-			read(t, source.files, "openapi/identity/openapi.yaml", &contract)
+	for _, b := range baselines(t) {
+		t.Run(b.name, func(t *testing.T) {
+			var contract identityContract
+			read(t, b.openapi, "openapi/identity/openapi.yaml", &contract)
 
 			keys, ok := contract.Paths["/internal/v1/keys"]["get"]
 			if !ok || keys.OperationID != "getKeys" {

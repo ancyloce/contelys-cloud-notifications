@@ -126,6 +126,7 @@ func defaults(t *testing.T) settings {
 		"send":      map[string]any{"paused": false, "concurrency": 4, "attempts": 5, "backoff": map[string]any{"first": "1m", "longest": "1h"}},
 		"links":     map[string]any{"base": "https://app.example.test"},
 		"retention": map[string]any{"personalData": "720h", "identities": "384h"},
+		"telemetry": map[string]any{"collector_url": traces.url()},
 	}
 }
 
@@ -143,6 +144,8 @@ func (s settings) set(path string, value any) settings {
 // instance is one running Notifications container.
 type instance struct {
 	container *testcontainers.DockerContainer
+	// sampled is set once the instance is in the run's sample (N14).
+	sampled bool
 }
 
 // files are what the instance reads: its configuration, the certificates and its secrets.
@@ -164,6 +167,7 @@ func files(t *testing.T, s settings, omit ...string) []testcontainers.ContainerF
 		configDir + "/smtp-ca.crt":        env.ca.PEM,
 		secretsDir + "/database-password": []byte(databasePassword + "\n"),
 		secretsDir + "/workload-secret":   []byte(workloadSecret + "\n"),
+		smtpPasswordFile:                  []byte(smtpPassword + "\n"),
 	}
 	var out []testcontainers.ContainerFile
 	for path, content := range all {
@@ -199,6 +203,7 @@ func run(t *testing.T, s settings, ready wait.Strategy, omit ...string) *instanc
 	}
 	n := &instance{container: c}
 	t.Cleanup(func() {
+		sampleInstance(t, n)
 		if t.Failed() {
 			t.Logf("Notifications' log:\n%s", logsOf(c))
 		}
@@ -244,6 +249,7 @@ func applyLive(t *testing.T, n *instance, s settings) {
 // removes its container. Its database stays.
 func stopInstance(t *testing.T, n *instance) {
 	t.Helper()
+	sampleInstance(t, n)
 	if err := testcontainers.TerminateContainer(n.container); err != nil {
 		t.Fatalf("stop Notifications: %v", err)
 	}

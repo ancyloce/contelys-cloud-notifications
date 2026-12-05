@@ -9,9 +9,9 @@ import (
 
 // N13 at run time, a missing version, a subject with a line break and an unlisted variable: a
 // notification delivery whose frozen inputs the image cannot render as they were frozen is not
-// rendered. Its render is refused and counted by reason, it is never claimed, it stays READY until
-// its expiry, and it ends EXPIRED. The frozen inputs are changed while sending is paused, as an
-// older image could have frozen them.
+// rendered. Its render is refused and counted by reason, which the signals report (ticket T17), it
+// is never claimed, it stays READY until its expiry, and it ends EXPIRED. The frozen inputs are
+// changed while sending is paused, as an older image could have frozen them.
 func TestARenderThatDiffersFromWhatWasFrozenIsRefused(t *testing.T) {
 	cases := []struct {
 		reason, change string
@@ -49,6 +49,9 @@ func TestARenderThatDiffersFromWhatWasFrozenIsRefused(t *testing.T) {
 			if got := len(messagesTo(t, invitations[c.reason].address)); got != 0 {
 				t.Errorf("a refused render sent %d emails", got)
 			}
+			// The job runs again later and is refused again, so the count is at least one.
+			n.waitSeries(t, rendersRefused+`{reason="`+c.reason+`",template_key="organization.invitation"}`,
+				func(refused float64) bool { return refused >= 1 })
 		})
 	}
 }

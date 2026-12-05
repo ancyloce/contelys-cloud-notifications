@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"net/textproto"
 	"os"
+	"strings"
 	"time"
 
 	gomail "github.com/wneessen/go-mail"
@@ -46,6 +47,10 @@ const (
 	// phaseMessage is a message that could not be composed, which no mail server ever saw.
 	phaseMessage = "message"
 	phaseConnect = "connect"
+	// phaseAuth is the AUTH after TLS, whose refusal is temporary whatever its reply (design,
+	// section 05): the credential is the configuration's fault, and the message never reached the
+	// server.
+	phaseAuth    = "auth"
 	phaseMail    = "mail"
 	phaseRcpt    = "rcpt"
 	phaseData    = "data"
@@ -65,6 +70,10 @@ type Server struct {
 	Roots *x509.CertPool
 	// From is the envelope sender and the From address: smtp.from.
 	From string
+	// Account is the account with which a send attempt authenticates after TLS, by go-mail's
+	// strongest mechanism that the server offers. Without one nothing authenticates. The settings
+	// allow an account only with TLS.
+	Account *Account
 	// Connect bounds the TCP connection, Command its greeting, EHLO, STARTTLS and AUTH, and Content
 	// the submission of a message, from MAIL to the final reply and the QUIT after it.
 	Connect, Command, Content time.Duration
@@ -96,7 +105,8 @@ func Roots(caFile string) (*x509.CertPool, error) {
 }
 
 // Reachable connects to the mail server, negotiates TLS as its mode says, verifying the server's
-// certificate, and quits without sending anything.
+// certificate, and quits without sending anything. It never authenticates, so that the probe of
+// every few seconds neither sends the credential nor locks the account out with a wrong one.
 func (s Server) Reachable(ctx context.Context) error {
 	client, err := s.client(s.Command)
 	if err != nil {
@@ -141,7 +151,12 @@ func (s Server) Send(ctx context.Context, e sending.Email) notifications.Submiss
 	message.SetBodyString(gomail.TypeTextPlain, e.Text)
 	message.AddAlternativeString(gomail.TypeTextHTML, e.HTML)
 
-	connecting, err := s.client(s.Command)
+	credential, err := s.credential()
+	if err != nil {
+		// The password's file cannot be read: no AUTH was sent, and nothing was refused for good.
+		return refusedTemporarily(submission, phaseAuth, 0)
+	}
+	connecting, err := s.client(s.Command, credential...)
 	if err != nil {
 		return refused(submission, phaseMessage, 0)
 	}
@@ -153,6 +168,9 @@ func (s Server) Send(ctx context.Context, e sending.Email) notifications.Submiss
 	defer cancel()
 	connection, err := connecting.DialToSMTPClientWithContext(dial)
 	if err != nil {
+		if authenticationFailed(err) {
+			return refusedTemporarily(submission, phaseAuth, replyCode(err))
+		}
 		// Nothing of the message was sent, so only a 5xx reply makes the refusal permanent.
 		return refused(submission, phaseConnect, replyCode(err))
 	}
@@ -206,6 +224,10 @@ func refused(s notifications.Submission, phase string, code int) notifications.S
 	if code >= 500 {
 		return refusedPermanently(s, phase, code)
 	}
+	return refusedTemporarily(s, phase, code)
+}
+
+func refusedTemporarily(s notifications.Submission, phase string, code int) notifications.Submission {
 	s.Outcome, s.Phase, s.ReplyCode = notifications.OutcomeRefusedTemporarily, phase, code
 	return s
 }
@@ -234,14 +256,58 @@ func replyCode(err error) int {
 	return 0
 }
 
-// client is a go-mail client of the server, whose connection allows timeout for each exchange.
-// go-mail never sends again on its own.
-func (s Server) client(timeout time.Duration) (*gomail.Client, error) {
+// Account is an account at the mail server: its username, and the file of its SMTP password, which
+// is read for each connection as the database's is (ADR 0020).
+type Account struct {
+	Username, PasswordFile string
+}
+
+// Password reads the account's SMTP password from its file.
+func (a Account) Password() (string, error) {
+	password, err := os.ReadFile(a.PasswordFile)
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(string(password)), nil
+}
+
+// credential is the options with which a send attempt authenticates, with the password read from
+// its file now, or none without an account.
+func (s Server) credential() ([]gomail.Option, error) {
+	if s.Account == nil {
+		return nil, nil
+	}
+	password, err := s.Account.Password()
+	if err != nil {
+		return nil, err
+	}
+	return []gomail.Option{
+		gomail.WithSMTPAuth(gomail.SMTPAuthAutoDiscover),
+		gomail.WithUsername(s.Account.Username),
+		gomail.WithPassword(password),
+	}, nil
+}
+
+// authenticationFailed reports whether err is go-mail's failure to authenticate after TLS: a server
+// that offers no AUTH or no mechanism that go-mail supports, or one that refused the credential.
+// go-mail v0.8.2 marks a refused AUTH by no type or sentinel, only by the text that wraps the
+// server's reply, so this reads that text. The scenario of a refused credential fails if an
+// upgrade of go-mail changes it.
+func authenticationFailed(err error) bool {
+	text := err.Error()
+	return strings.HasPrefix(text, "SMTP AUTH failed: ") || text == "server does not support SMTP AUTH" ||
+		errors.Is(err, gomail.ErrNoSupportedAuthDiscovered)
+}
+
+// client is a go-mail client of the server, whose connection allows timeout for each exchange,
+// with the options of a credential, if any. go-mail never sends again on its own.
+func (s Server) client(timeout time.Duration, credential ...gomail.Option) (*gomail.Client, error) {
 	options := []gomail.Option{
 		gomail.WithPort(s.Port),
 		gomail.WithTimeout(timeout),
 		gomail.WithTLSConfig(&tls.Config{RootCAs: s.Roots, ServerName: s.Host, MinVersion: tls.VersionTLS12}),
 	}
+	options = append(options, credential...)
 	switch s.TLS {
 	case StartTLS:
 		options = append(options, gomail.WithTLSPolicy(gomail.TLSMandatory))

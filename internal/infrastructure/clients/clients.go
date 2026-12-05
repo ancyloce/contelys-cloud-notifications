@@ -27,14 +27,16 @@ func Authority(file string) (*x509.CertPool, error) {
 	return roots, nil
 }
 
-// Transport is the transport of the calls to Edge's internal listener, verified against the
-// authority in authorityFile, which carries each call's trace.
-func Transport(authorityFile string) (http.RoundTripper, error) {
-	roots, err := Authority(authorityFile)
-	if err != nil {
-		return nil, err
-	}
+// Transport is the transport of the calls to Edge's internal listener. It carries each call's
+// trace, and verifies the listener against roots, the installation's certificate authority.
+func Transport(roots *x509.CertPool) http.RoundTripper {
 	base := http.DefaultTransport.(*http.Transport).Clone()
-	base.TLSClientConfig = &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS12}
-	return telemetry.Transport(base), nil
+	base.TLSClientConfig = TLSConfig(roots)
+	return telemetry.Transport(base)
+}
+
+// TLSConfig is the TLS of a connection that verifies its server against roots, the installation's
+// certificate authority (ADR 0039), for the name in the server's address.
+func TLSConfig(roots *x509.CertPool) *tls.Config {
+	return &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS12}
 }

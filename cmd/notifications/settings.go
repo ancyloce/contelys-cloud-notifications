@@ -32,6 +32,9 @@ type settings struct {
 	} `yaml:"database"`
 	Kafka struct {
 		Brokers []string `yaml:"brokers"`
+		// TLS reaches each broker over TLS and verifies its certificate against tls.authority, for
+		// the name in its address, as the VM profile's brokers require (ticket T19).
+		TLS bool `yaml:"tls"`
 	} `yaml:"kafka"`
 	Internal struct {
 		// URL is the address of Edge's internal listener, under which each neighbour's slug
@@ -45,10 +48,14 @@ type settings struct {
 		Host string `yaml:"host"`
 		Port int    `yaml:"port"`
 		// TLS is starttls, implicit or, only when set explicitly, none.
-		TLS      string `yaml:"tls"`
-		CA       string `yaml:"ca"`
-		From     string `yaml:"from"`
-		Timeouts struct {
+		TLS  string `yaml:"tls"`
+		CA   string `yaml:"ca"`
+		From string `yaml:"from"`
+		// Username and PasswordFile are the account with which Notifications authenticates, only
+		// over TLS, and the file of its SMTP password. Set both or neither.
+		Username     string `yaml:"username"`
+		PasswordFile string `yaml:"password_file"`
+		Timeouts     struct {
 			Connect time.Duration `yaml:"connect"`
 			Command time.Duration `yaml:"command"`
 			Content time.Duration `yaml:"content"`
@@ -74,6 +81,14 @@ type settings struct {
 		PersonalData time.Duration `yaml:"personalData"`
 		Identities   time.Duration `yaml:"identities"`
 	} `yaml:"retention"`
+	Telemetry struct {
+		// CollectorURL is the address of the OpenTelemetry Collector's OTLP receiver over HTTPS,
+		// such as https://collector:4318, to which Notifications sends its spans, verified against
+		// tls.authority. Without it the spans are dropped. The key is Identity's, and provisional
+		// as Identity's is, until issues 11 and 19 of the phase 1 platform decide how a domain
+		// service's spans leave it.
+		CollectorURL string `yaml:"collector_url"`
+	} `yaml:"telemetry"`
 }
 
 // live lists the settings that change without a restart (spec, "Configuration"). Every other
@@ -104,6 +119,8 @@ func validate(s settings) error {
 		if _, err := mail.ParseTLSMode(s.SMTP.TLS); err != nil {
 			problems = append(problems, err.Error())
 		}
+		require((s.SMTP.Username == "") == (s.SMTP.PasswordFile == ""), "smtp.username and smtp.password_file are set both or neither")
+		require(s.SMTP.Username == "" || s.SMTP.TLS != string(mail.None), "smtp.username is never set with smtp.tls none, which would send the password in clear")
 		_, err := netmail.ParseAddress(s.SMTP.From)
 		require(err == nil, "smtp.from must be an email address")
 		require(s.SMTP.Timeouts.Connect > 0 && s.SMTP.Timeouts.Command > 0 && s.SMTP.Timeouts.Content > 0, "smtp.timeouts.connect, command and content must be positive")
@@ -116,6 +133,7 @@ func validate(s settings) error {
 	if err := retention.CheckIdentities(s.Retention.Identities); err != nil {
 		problems = append(problems, "retention.identities: "+err.Error())
 	}
+	require(s.Telemetry.CollectorURL == "" || isHTTPS(s.Telemetry.CollectorURL), "telemetry.collector_url must be an https URL")
 	if len(problems) > 0 {
 		return errors.New(strings.Join(problems, "; "))
 	}

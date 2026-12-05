@@ -55,7 +55,7 @@ func startErasureInstance(t *testing.T, s settings) *instance {
 }
 
 // The family's four other events are skipped with their inbox markers, so that a repeat of one is
-// not even skipped again. PrincipalErased is applied.
+// not even skipped again, and each is counted by its type (ticket T17). PrincipalErased is applied.
 func TestIdentitysOtherEventsAreSkipped(t *testing.T) {
 	n := startErasureInstance(t, defaults(t))
 	principal := newPrincipal()
@@ -78,6 +78,7 @@ func TestIdentitysOtherEventsAreSkipped(t *testing.T) {
 			t.Errorf("%s was skipped %d times, not once with its type: %v", eventType, len(lines), lines)
 		}
 		n.notLogged(t, "an erasure was applied", "event_id", e.id)
+		n.reports(t, "after the skipped events", map[string]float64{skippedEvents + `{event_type="` + eventType + `"}`: 1})
 	}
 	n.notLogged(t, "an event was skipped", "event_id", erasure.id)
 }
@@ -112,9 +113,10 @@ func TestARepeatedErasureIsDroppedAndAReplayedOneAppliedAgain(t *testing.T) {
 // principal topic again from the position that the restored database records, not from the offset
 // that the consumer group committed to Kafka past the erasure, and so applies the erasure again at
 // start. It does not read again the event that the restored database had consumed, which the inbox
-// is staged to have forgotten, so that reading it again would be logged. The scenario asserts
-// neither the subscription's lag nor the rows that the erasure erases again, since the principal
-// has no notification delivery here.
+// is staged to have forgotten, so that reading it again would be logged. The subscription's lag
+// then reaches zero, which the procedure after a restore waits for (ticket T17). The scenario does
+// not assert the rows that the erasure erases again, since the principal has no notification
+// delivery here.
 func TestARestoreAppliesAnErasureAgain(t *testing.T) {
 	s := defaults(t)
 	n := startErasureInstance(t, s)
@@ -144,4 +146,8 @@ func TestARestoreAppliesAnErasureAgain(t *testing.T) {
 	if lines := next.logged(t, "an erasure was applied", "event_id", erasure.id); len(lines) != 1 {
 		t.Errorf("the restored instance applied the erasure %d times, not once", len(lines))
 	}
+	// The procedure after a restore reopens sending once this lag is zero (design, section 10).
+	next.reports(t, "after the restored instance caught up", map[string]float64{
+		consumerLag + `{messaging_consumer_group_name="` + principalsGroup + `"}`: 0,
+	})
 }
