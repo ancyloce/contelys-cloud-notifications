@@ -32,16 +32,16 @@ import (
 // subscription is the shared service library's inbox.lag, and the time that a job took its job
 // queue's messaging.process.duration.
 const (
-	deliveries        = "notifications_deliveries"
-	oldestReady       = "notifications_deliveries_oldest_ready_age_seconds"
-	oldestUncertain   = "notifications_deliveries_oldest_uncertain_age_seconds"
-	sendAttempts      = "notifications_send_attempts_total"
-	acceptanceCount   = "notifications_acceptance_duration_seconds_count"
-	skippedEvents     = "notifications_events_skipped_total"
-	lookupsFailed     = "notifications_lookups_failed_total"
-	rendersRefused    = "notifications_renders_refused_total"
-	consumerLag       = "inbox_lag"
-	jobDurationsCount = "messaging_process_duration_seconds_count"
+	notificationDeliveries = "notifications_deliveries"
+	oldestReady            = "notifications_deliveries_oldest_ready_age_seconds"
+	oldestUncertain        = "notifications_deliveries_oldest_uncertain_age_seconds"
+	sendAttempts           = "notifications_send_attempts_total"
+	acceptanceCount        = "notifications_acceptance_duration_seconds_count"
+	skippedEvents          = "notifications_events_skipped_total"
+	lookupsFailed          = "notifications_lookups_failed_total"
+	rendersRefused         = "notifications_renders_refused_total"
+	consumerLag            = "inbox_lag"
+	jobDurationsCount      = "messaging_process_duration_seconds_count"
 )
 
 // invitationIssued is the type of an InvitationIssued, its ce_type and its event.type.
@@ -66,16 +66,16 @@ func TestNotificationsReportsItsSignals(t *testing.T) {
 	waitMessagesTo(t, invitation.address, 1)
 
 	n.reports(t, "after one invitation was sent", map[string]float64{
-		deliveries + `{state="ACCEPTED"}`:  1,
-		deliveries + `{state="READY"}`:     0,
-		deliveries + `{state="UNCERTAIN"}`: 0,
-		oldestReady:                        0,
-		oldestUncertain:                    0,
+		notificationDeliveries + `{state="ACCEPTED"}`:  1,
+		notificationDeliveries + `{state="READY"}`:     0,
+		notificationDeliveries + `{state="UNCERTAIN"}`: 0,
+		oldestReady:     0,
+		oldestUncertain: 0,
 		sendAttempts + `{outcome="ACCEPTED",smtp_phase="end-of-data"}`:                            1,
 		acceptanceCount + `{event_type="` + invitationIssued + `"}`:                               1,
 		skippedEvents + `{event_type="` + createdType + `"}`:                                      1,
 		lookupsFailed + `{code="unavailable",neighbour="organization-access",status="503"}`:       1,
-		consumerLag + `{messaging_consumer_group_name="notifications.invitations"}`:               0,
+		consumerLag + `{messaging_consumer_group_name="` + invitationsGroup + `"}`:                0,
 		jobDurationsCount + `{messaging_destination_name="send",messaging_river_job_kind="send"}`: 1,
 	})
 	text := n.scrape(t)
@@ -125,7 +125,7 @@ func TestTheAlertRulesFireOnTheSignalsOfAScenario(t *testing.T) {
 	t.Run("NotificationsUncertainSendsRise", func(t *testing.T) {
 		s := defaults(t)
 		n, edge, invitation := sendingScenario(t, s)
-		uncertain := deliveries + `{state="UNCERTAIN"}`
+		uncertain := notificationDeliveries + `{state="UNCERTAIN"}`
 		before := n.waitSeries(t, uncertain, func(float64) bool { return true })
 		for _, next := range []invited{invitation, invitation.to(), invitation.to()} {
 			edge.organizationAccess.Know(next.id, valid(next.address))
@@ -137,7 +137,7 @@ func TestTheAlertRulesFireOnTheSignalsOfAScenario(t *testing.T) {
 		after := n.waitSeries(t, uncertain, func(v float64) bool { return v >= before+3 })
 
 		firesOn(t, "NotificationsUncertainSendsRise", nil, "80m", []string{
-			instanceSeries(deliveries, `state="UNCERTAIN"`) + " " + fmt.Sprintf("%.0fx60 %.0fx30", before, after),
+			instanceSeries(notificationDeliveries, `state="UNCERTAIN"`) + " " + fmt.Sprintf("%.0fx60 %.0fx30", before, after),
 		})
 	})
 
@@ -147,10 +147,10 @@ func TestTheAlertRulesFireOnTheSignalsOfAScenario(t *testing.T) {
 		behind := invitation.to()
 		edge.organizationAccess.Know(behind.id, valid(behind.address))
 		publish(t, invitation.issued(), behind.issued())
-		group := `messaging_consumer_group_name="notifications.invitations"`
+		group := `messaging_consumer_group_name="` + invitationsGroup + `"`
 		lag := n.waitSeries(t, consumerLag+"{"+group+"}", func(v float64) bool { return v >= 2 })
 
-		firesOn(t, "NotificationsConsumerLags", map[string]string{"messaging_consumer_group_name": "notifications.invitations"}, "20m", []string{
+		firesOn(t, "NotificationsConsumerLags", map[string]string{"messaging_consumer_group_name": invitationsGroup}, "20m", []string{
 			instanceSeries(consumerLag, group+`,messaging_destination_name="organization-access.organization"`) + " " +
 				strconv.FormatFloat(lag, 'f', 0, 64) + "x30",
 		})
@@ -223,7 +223,7 @@ func (n *instance) metricsText() (string, error) {
 		return "", err
 	}
 	if answer.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("GET /metrics answered %d", answer.StatusCode)
+		return "", fmt.Errorf("GET /metrics answered %d: %s", answer.StatusCode, strings.TrimSpace(string(body)))
 	}
 	return string(body), nil
 }

@@ -151,7 +151,7 @@ const backlogTimeout = 2 * time.Second
 // Uncertain one has been uncertain. Every instance reports the same values, read from the one
 // database. A scrape while the ledger cannot be read reports none of them.
 func (s *signals) observe(ledger *postgres.Ledger) error {
-	deliveries, err := s.meter.Int64ObservableGauge("notifications.deliveries", metric.WithUnit("{notification_delivery}"),
+	notificationDeliveries, err := s.meter.Int64ObservableGauge("notifications.deliveries", metric.WithUnit("{notification_delivery}"),
 		metric.WithDescription("The notification deliveries, by state."))
 	if err != nil {
 		return err
@@ -174,17 +174,21 @@ func (s *signals) observe(ledger *postgres.Ledger) error {
 			return err
 		}
 		for _, state := range notifications.States {
-			o.ObserveInt64(deliveries, held.Deliveries[state], metric.WithAttributes(attribute.String("state", string(state))))
+			o.ObserveInt64(notificationDeliveries, held.NotificationDeliveries[state], metric.WithAttributes(attribute.String("state", string(state))))
 		}
 		o.ObserveFloat64(oldestReady, held.OldestReady.Seconds())
 		o.ObserveFloat64(oldestUncertain, held.OldestUncertain.Seconds())
 		return nil
-	}, deliveries, oldestReady, oldestUncertain)
+	}, notificationDeliveries, oldestReady, oldestUncertain)
 	return err
 }
 
 // tracesPath is the path of OTLP's receiver of spans over HTTP.
 const tracesPath = "/v1/traces"
+
+// exportTimeout bounds each attempt to export spans to the OpenTelemetry Collector, and the export
+// of the last spans when an instance stops.
+const exportTimeout = 10 * time.Second
 
 // collector returns the exporter that sends spans to the OpenTelemetry Collector at address, an
 // https one, over OTLP/HTTP, verifying the Collector's certificate against the installation's
@@ -192,5 +196,6 @@ const tracesPath = "/v1/traces"
 func collector(ctx context.Context, address string, authority *x509.CertPool) (sdktrace.SpanExporter, error) {
 	return otlptracehttp.New(ctx,
 		otlptracehttp.WithEndpointURL(strings.TrimSuffix(address, "/")+tracesPath),
-		otlptracehttp.WithTLSClientConfig(clients.TLSConfig(authority)))
+		otlptracehttp.WithTLSClientConfig(clients.TLSConfig(authority)),
+		otlptracehttp.WithTimeout(exportTimeout))
 }

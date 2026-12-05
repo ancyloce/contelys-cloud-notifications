@@ -99,9 +99,9 @@ func TestNotificationsAuthenticatesToTheMailServer(t *testing.T) {
 
 // A mail server that refuses the credential, with 535 to AUTH, gives a send attempt refused
 // temporarily at the SMTP phase auth, not permanently: the fault is the configuration's, and the
-// mail server never received the message (ticket T22, Q22 of the plan). The notification delivery
-// waits with backoff, and once the password's file holds the right password, which the instance
-// reads for each connection, the next attempt is accepted.
+// mail server never received the message (ticket T22, design, section 05). The notification
+// delivery waits with backoff, and once the password's file holds the right password, which the
+// instance reads for each connection, the next attempt is accepted.
 func TestARefusedCredentialHoldsTheEmailBackUntilItIsCorrected(t *testing.T) {
 	server := startAccountServer(t, "starttls")
 	s := server.credential(defaults(t)).set("send.attempts", 30).set("send.backoff", map[string]any{"first": "1s", "longest": "2s"})

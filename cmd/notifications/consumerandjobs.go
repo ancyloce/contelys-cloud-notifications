@@ -22,7 +22,6 @@ import (
 	"github.com/ancyloce/contelys-cloud-notifications/internal/application/sending"
 	"github.com/ancyloce/contelys-cloud-notifications/internal/application/templates"
 	"github.com/ancyloce/contelys-cloud-notifications/internal/domain/notifications"
-	"github.com/ancyloce/contelys-cloud-notifications/internal/infrastructure/clients"
 	"github.com/ancyloce/contelys-cloud-notifications/internal/infrastructure/clients/organizationaccess"
 	"github.com/ancyloce/contelys-cloud-notifications/internal/infrastructure/events"
 	"github.com/ancyloce/contelys-cloud-notifications/internal/infrastructure/postgres"
@@ -66,22 +65,18 @@ func sendTiming(deadline time.Duration) (timeout, rescueAfter time.Duration) {
 }
 
 // newConsumerAndJobs builds the consumers, the send jobs and the periodic jobs over the ledger,
-// with the clients of the neighbours that they ask through Edge's internal listener, and reports
-// what they do through signals. The consumers reach Kafka with brokersTLS, or without TLS when it
-// is nil.
-func newConsumerAndJobs(logger *slog.Logger, store *config.Store[settings], pool *pgxpool.Pool, ledger *postgres.Ledger, catalogue *templates.Catalogue, signals *signals, brokersTLS *tls.Config) (*consumerAndJobs, error) {
+// with the clients of the neighbours that they ask through Edge's internal listener with
+// edgeTransport, and reports what they do through signals. The consumers reach Kafka with
+// brokersTLS, or without TLS when it is nil.
+func newConsumerAndJobs(logger *slog.Logger, store *config.Store[settings], pool *pgxpool.Pool, ledger *postgres.Ledger, catalogue *templates.Catalogue, signals *signals, brokersTLS *tls.Config, edgeTransport http.RoundTripper) (*consumerAndJobs, error) {
 	s := store.Current().Values
 	lookupFailed := func(ctx context.Context, status int, code string) {
 		signals.lookupFailed(ctx, organizationaccess.Slug, status, code)
 		logger.WarnContext(ctx, "a lookup could not be answered", "neighbour", organizationaccess.Slug, "status", status, "code", code)
 	}
-	base, err := clients.Transport(s.TLS.Authority)
-	if err != nil {
-		return nil, err
-	}
 	holder, err := tokens.NewHolder(tokens.HolderOptions{
 		WorkloadTokens: strings.TrimSuffix(s.Internal.URL, "/") + "/identity/internal/v1/workload-tokens",
-		Client:         &http.Client{Transport: base, Timeout: tokenTimeout},
+		Client:         &http.Client{Transport: edgeTransport, Timeout: tokenTimeout},
 		Deployable:     slug,
 		SecretFile:     s.Internal.SecretFile,
 		Logger:         logger,
@@ -89,7 +84,7 @@ func newConsumerAndJobs(logger *slog.Logger, store *config.Store[settings], pool
 	if err != nil {
 		return nil, err
 	}
-	invitations, err := organizationaccess.New(s.Internal.URL, holder.Transport(organizationaccess.Slug, base), lookupFailed)
+	invitations, err := organizationaccess.New(s.Internal.URL, holder.Transport(organizationaccess.Slug, edgeTransport), lookupFailed)
 	if err != nil {
 		return nil, err
 	}

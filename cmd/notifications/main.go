@@ -8,6 +8,7 @@ package main
 import (
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"flag"
 	"fmt"
@@ -130,7 +131,12 @@ func serve(ctx context.Context, args []string, out io.Writer) int {
 	spans := &redactedSpans{}
 	logger, shutdown := telemetry.Setup(slug, spans, out)
 	logger = slog.New(redacting{logger.Handler()})
-	defer func() { _ = shutdown(context.WithoutCancel(ctx)) }()
+	defer func() {
+		// The last spans leave within one export's time, also when the Collector does not answer.
+		flushing, cancel := context.WithTimeout(context.WithoutCancel(ctx), exportTimeout)
+		defer cancel()
+		_ = shutdown(flushing)
+	}()
 
 	store, err := config.Open(path, config.Options[settings]{Validate: validate, Live: live})
 	if err != nil {
@@ -145,12 +151,15 @@ func serve(ctx context.Context, args []string, out io.Writer) int {
 		logger.Error("a changed configuration was refused", "error", err)
 	})
 	s := store.Current().Values
+	// The installation's certificate authority verifies every server that an instance reaches over
+	// TLS: the Collector, Kafka and Edge's internal listener (ADR 0039).
+	authority, err := clients.Authority(s.TLS.Authority)
+	if err != nil {
+		logger.Error("the installation's certificate authority cannot be read", "error", err)
+		return 1
+	}
+	brokersTLS, edgeTransport := kafkaTLS(s, authority), clients.Transport(authority)
 	if s.Telemetry.CollectorURL != "" {
-		authority, err := clients.Authority(s.TLS.Authority)
-		if err != nil {
-			logger.Error("the spans cannot be sent", "error", err)
-			return 1
-		}
 		exporter, err := collector(ctx, s.Telemetry.CollectorURL, authority)
 		if err != nil {
 			logger.Error("the spans cannot be sent", "error", err)
@@ -185,14 +194,9 @@ func serve(ctx context.Context, args []string, out io.Writer) int {
 	if templatesErr != nil {
 		logger.Error("the templates cannot be loaded", "error", templatesErr)
 	}
-	brokersTLS, err := kafkaTLS(s)
-	if err != nil {
-		logger.Error("Kafka's TLS cannot be configured", "error", err)
-		return 1
-	}
 	var consumerAndJobs *consumerAndJobs
 	if templatesErr == nil {
-		if consumerAndJobs, err = newConsumerAndJobs(logger, store, pool, ledger, catalogue, signals, brokersTLS); err != nil {
+		if consumerAndJobs, err = newConsumerAndJobs(logger, store, pool, ledger, catalogue, signals, brokersTLS, edgeTransport); err != nil {
 			logger.Error("the consumer and the send jobs cannot be configured", "error", err)
 			return 1
 		}
@@ -203,7 +207,7 @@ func serve(ctx context.Context, args []string, out io.Writer) int {
 		{Name: "migrations", Required: true, Run: ledger.Migrated},
 		{Name: "templates", Required: true, Run: func(context.Context) error { return templatesErr }},
 	}
-	neighbours, err := neighbourSignals(ctx, logger, s, brokersTLS)
+	neighbours, err := neighbourSignals(ctx, logger, s, brokersTLS, edgeTransport)
 	if err != nil {
 		logger.Error("a neighbour cannot be configured", "error", err)
 		return 1
@@ -236,31 +240,24 @@ func serve(ctx context.Context, args []string, out io.Writer) int {
 }
 
 // kafkaTLS is the TLS of the connections to Kafka: nil without kafka.tls, and otherwise TLS that
-// verifies each broker against tls.authority (ADR 0039).
-func kafkaTLS(s settings) (*tls.Config, error) {
+// verifies each broker against authority, the installation's (ADR 0039).
+func kafkaTLS(s settings, authority *x509.CertPool) *tls.Config {
 	if !s.Kafka.TLS {
-		return nil, nil
+		return nil
 	}
-	authority, err := clients.Authority(s.TLS.Authority)
-	if err != nil {
-		return nil, err
-	}
-	return clients.TLSConfig(authority), nil
+	return clients.TLSConfig(authority)
 }
 
-// neighbourSignals are the readiness signals of Kafka, reached with brokersTLS, Identity and the
-// mail server, which never take the instance out of routing, and the warning of plain SMTP.
-func neighbourSignals(ctx context.Context, logger *slog.Logger, s settings, brokersTLS *tls.Config) ([]health.Check, error) {
+// neighbourSignals are the readiness signals of Kafka, reached with brokersTLS, Identity, reached
+// through Edge's internal listener with edgeTransport, and the mail server, which never take the
+// instance out of routing, and the warning of plain SMTP.
+func neighbourSignals(ctx context.Context, logger *slog.Logger, s settings, brokersTLS *tls.Config, edgeTransport http.RoundTripper) ([]health.Check, error) {
 	brokers, err := kafka.Open(s.Kafka.Brokers, brokersTLS)
 	if err != nil {
 		return nil, err
 	}
 	context.AfterFunc(ctx, brokers.Close)
-	transport, err := clients.Transport(s.TLS.Authority)
-	if err != nil {
-		return nil, err
-	}
-	identityClient, err := identity.New(s.Internal.URL, transport)
+	identityClient, err := identity.New(s.Internal.URL, edgeTransport)
 	if err != nil {
 		return nil, err
 	}
@@ -303,18 +300,19 @@ func mailServer(s settings) (mail.Server, error) {
 	if err != nil {
 		return mail.Server{}, err
 	}
+	server := mail.Server{
+		Host: s.SMTP.Host, Port: s.SMTP.Port, TLS: mode, Roots: roots, From: s.SMTP.From,
+		Connect: s.SMTP.Timeouts.Connect, Command: s.SMTP.Timeouts.Command, Content: s.SMTP.Timeouts.Content,
+	}
 	// The password is read again for each connection; a file that cannot be read at start ends the
 	// start with its reason, rather than refusing every send attempt at auth without one.
 	if s.SMTP.Username != "" {
-		if _, err := os.ReadFile(s.SMTP.PasswordFile); err != nil {
+		server.Account = &mail.Account{Username: s.SMTP.Username, PasswordFile: s.SMTP.PasswordFile}
+		if _, err := server.Account.Password(); err != nil {
 			return mail.Server{}, fmt.Errorf("smtp.password_file: %w", err)
 		}
 	}
-	return mail.Server{
-		Host: s.SMTP.Host, Port: s.SMTP.Port, TLS: mode, Roots: roots, From: s.SMTP.From,
-		Username: s.SMTP.Username, PasswordFile: s.SMTP.PasswordFile,
-		Connect: s.SMTP.Timeouts.Connect, Command: s.SMTP.Timeouts.Command, Content: s.SMTP.Timeouts.Content,
-	}, nil
+	return server, nil
 }
 
 // listen serves handler on the instance's TLS listener until ctx ends.

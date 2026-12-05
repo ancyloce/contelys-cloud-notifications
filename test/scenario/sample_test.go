@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"net/url"
@@ -22,6 +23,7 @@ import (
 	"github.com/ancyloce/contelys-cloud-libs-service/inbox"
 	"github.com/twmb/franz-go/pkg/kerr"
 	"github.com/twmb/franz-go/pkg/kgo"
+	"github.com/twmb/franz-go/pkg/kmsg"
 	collector "go.opentelemetry.io/proto/otlp/collector/trace/v1"
 	tracepb "go.opentelemetry.io/proto/otlp/trace/v1"
 	"google.golang.org/protobuf/encoding/protojson"
@@ -110,29 +112,40 @@ func sampleInstance(t *testing.T, n *instance) {
 	keep(metricsOf+t.Name(), text)
 }
 
+// deadLettersReadWithin bounds the reading of one subscription's dead letters up to their end,
+// with the request for that end.
+const deadLettersReadWithin = 30 * time.Second
+
 // sampleDeadLetters adds the records of the subscription's dead letters to the sample, with their
-// keys and headers, and their values as Kafka holds them. A topic that no scenario created holds
-// none. Any other error of a fetch ends the sample, so that a Kafka that cannot be read never
-// leaves the dead letters out unnoticed.
+// keys and headers, and their values as Kafka holds them. It reads each partition from its start up
+// to the end that Kafka reports before the read, and stops there. A topic that no scenario created
+// holds none. Any error, and a read that does not reach the end within deadLettersReadWithin, ends
+// the sample, so that dead letters that cannot be read are never left out unnoticed.
 func sampleDeadLetters(ctx context.Context, subscription string) error {
 	topic := inbox.DeadLetterTopic(serverName, subscription)
-	client, err := kgo.NewClient(kgo.SeedBrokers(env.kafkaBrokers), kgo.ConsumeTopics(topic),
-		kgo.ConsumeResetOffset(kgo.NewOffset().AtStart()))
+	client, err := kgo.NewClient(kgo.SeedBrokers(env.kafkaBrokers))
 	if err != nil {
 		return err
 	}
 	defer client.Close()
-	polling, cancel := context.WithTimeout(ctx, 10*time.Second)
+	reading, cancel := context.WithTimeout(ctx, deadLettersReadWithin)
 	defer cancel()
-	for {
-		fetches := client.PollFetches(polling)
-		if polling.Err() != nil {
-			return nil
+	ends, err := endOffsets(reading, client, topic)
+	if err != nil || len(ends) == 0 {
+		return err
+	}
+	start := map[int32]kgo.Offset{}
+	for partition := range ends {
+		start[partition] = kgo.NewOffset().AtStart()
+	}
+	client.AddConsumePartitions(map[string]map[int32]kgo.Offset{topic: start})
+	for len(ends) > 0 {
+		fetches := client.PollFetches(reading)
+		if err := reading.Err(); err != nil {
+			return fmt.Errorf("%s: the partitions %v were not read up to their ends: %w", topic, slices.Sorted(maps.Keys(ends)), err)
 		}
-		for _, failed := range fetches.Errors() {
-			if !errors.Is(failed.Err, kerr.UnknownTopicOrPartition) {
-				return fmt.Errorf("%s: %w", failed.Topic, failed.Err)
-			}
+		if err := fetches.Err(); err != nil {
+			return fmt.Errorf("%s: %w", topic, err)
 		}
 		fetches.EachRecord(func(r *kgo.Record) {
 			var text strings.Builder
@@ -141,9 +154,53 @@ func sampleDeadLetters(ctx context.Context, subscription string) error {
 				fmt.Fprintf(&text, " %s=%s", h.Key, h.Value)
 			}
 			keep(deadLetters+subscription, text.String())
+			if r.Offset+1 >= ends[r.Partition] {
+				delete(ends, r.Partition)
+			}
 		})
 	}
+	return nil
 }
+
+// endOffsets is the end of each partition of the topic that holds a record: the offset that its
+// next record will take. A topic that does not exist has none.
+func endOffsets(ctx context.Context, client *kgo.Client, topic string) (map[int32]int64, error) {
+	described, err := describeTopic(ctx, client, topic)
+	if errors.Is(err, kerr.UnknownTopicOrPartition) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	request := kmsg.NewPtrListOffsetsRequest()
+	listed := kmsg.NewListOffsetsRequestTopic()
+	listed.Topic = topic
+	for _, p := range described.Partitions {
+		partition := kmsg.NewListOffsetsRequestTopicPartition()
+		partition.Partition, partition.Timestamp = p.Partition, latestOffset
+		listed.Partitions = append(listed.Partitions, partition)
+	}
+	request.Topics = append(request.Topics, listed)
+	response, err := request.RequestWith(ctx, client)
+	if err != nil {
+		return nil, err
+	}
+	ends := map[int32]int64{}
+	for _, t := range response.Topics {
+		for _, p := range t.Partitions {
+			if err := kerr.ErrorForCode(p.ErrorCode); err != nil {
+				return nil, fmt.Errorf("%s partition %d: %w", topic, p.Partition, err)
+			}
+			if p.Offset > 0 {
+				ends[p.Partition] = p.Offset
+			}
+		}
+	}
+	return ends, nil
+}
+
+// latestOffset is the timestamp with which a ListOffsets request asks for a partition's end.
+const latestOffset = -1
 
 // traces is the run's stand-in for the OpenTelemetry Collector: a Go TLS server in this process
 // that receives the spans of every instance over OTLP, as the fakes receive their calls. Every
@@ -221,13 +278,6 @@ func (r *traceReceiver) waitSpan(t *testing.T, what string, matches func(*tracep
 	}, func(*tracepb.Span) string { return "no span was received " + what })
 }
 
-// received is how many spans the receiver has got.
-func (r *traceReceiver) received() int {
-	r.Lock()
-	defer r.Unlock()
-	return len(r.spans)
-}
-
 // linksTo reports whether span links to the span spanID of the trace traceID, both in hex.
 func linksTo(span *tracepb.Span, traceID, spanID string) bool {
 	return slices.ContainsFunc(span.Links, func(link *tracepb.Span_Link) bool {
@@ -257,11 +307,9 @@ var addressForm = regexp.MustCompile(`[A-Za-z0-9._%+-]+(?:@|%40)example\.test`)
 // nothing.
 func violations() []string {
 	personal.Lock()
-	values := make(map[string]string, len(personal.kinds))
-	for value, kind := range personal.kinds {
-		values[value] = kind
-	}
+	kinds := maps.Clone(personal.kinds)
 	personal.Unlock()
+	values := slices.Sorted(maps.Keys(kinds))
 	sample.Lock()
 	pieces := slices.Clone(sample.pieces)
 	sample.Unlock()
@@ -281,9 +329,9 @@ func violations() []string {
 			continue
 		}
 		for _, line := range strings.Split(piece.text, "\n") {
-			for value, kind := range values {
+			for _, value := range values {
 				if strings.Contains(line, value) || strings.Contains(line, url.QueryEscape(value)) || strings.Contains(line, url.PathEscape(value)) {
-					found = append(found, fmt.Sprintf("%s holds %s %q…: %s", piece.source, article(kind), value[:shortest], shorten(line)))
+					found = append(found, fmt.Sprintf("%s holds %s %q…: %s", piece.source, article(kinds[value]), value[:shortest], shorten(line)))
 				}
 			}
 			for _, match := range addressForm.FindAllString(line, -1) {

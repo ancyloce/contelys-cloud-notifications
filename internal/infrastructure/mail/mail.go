@@ -70,11 +70,10 @@ type Server struct {
 	Roots *x509.CertPool
 	// From is the envelope sender and the From address: smtp.from.
 	From string
-	// Username and PasswordFile are the account with which a send attempt authenticates after TLS,
-	// by go-mail's strongest mechanism that the server offers, and the file of its SMTP password,
-	// read for each connection as the database's is (ADR 0020). Without a username nothing
-	// authenticates. The settings allow a username only with TLS.
-	Username, PasswordFile string
+	// Account is the account with which a send attempt authenticates after TLS, by go-mail's
+	// strongest mechanism that the server offers. Without one nothing authenticates. The settings
+	// allow an account only with TLS.
+	Account *Account
 	// Connect bounds the TCP connection, Command its greeting, EHLO, STARTTLS and AUTH, and Content
 	// the submission of a message, from MAIL to the final reply and the QUIT after it.
 	Connect, Command, Content time.Duration
@@ -257,20 +256,35 @@ func replyCode(err error) int {
 	return 0
 }
 
+// Account is an account at the mail server: its username, and the file of its SMTP password, which
+// is read for each connection as the database's is (ADR 0020).
+type Account struct {
+	Username, PasswordFile string
+}
+
+// Password reads the account's SMTP password from its file.
+func (a Account) Password() (string, error) {
+	password, err := os.ReadFile(a.PasswordFile)
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(string(password)), nil
+}
+
 // credential is the options with which a send attempt authenticates, with the password read from
-// its file now, or none without a username.
+// its file now, or none without an account.
 func (s Server) credential() ([]gomail.Option, error) {
-	if s.Username == "" {
+	if s.Account == nil {
 		return nil, nil
 	}
-	password, err := os.ReadFile(s.PasswordFile)
+	password, err := s.Account.Password()
 	if err != nil {
 		return nil, err
 	}
 	return []gomail.Option{
 		gomail.WithSMTPAuth(gomail.SMTPAuthAutoDiscover),
-		gomail.WithUsername(s.Username),
-		gomail.WithPassword(strings.TrimSpace(string(password))),
+		gomail.WithUsername(s.Account.Username),
+		gomail.WithPassword(password),
 	}, nil
 }
 

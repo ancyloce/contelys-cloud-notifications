@@ -11,9 +11,9 @@ import (
 // Backlog is the state of the ledger's notification deliveries, which Notifications' signals report
 // at each scrape (design, section 10).
 type Backlog struct {
-	// Deliveries counts the notification deliveries by state. A state that no notification
-	// delivery is in has no entry, and so counts 0.
-	Deliveries map[notifications.State]int64
+	// NotificationDeliveries counts the notification deliveries by state. A state that no
+	// notification delivery is in has no entry, and so counts 0.
+	NotificationDeliveries map[notifications.State]int64
 	// OldestReady is how long the oldest Ready notification delivery has waited since its
 	// notification was accepted, and OldestUncertain how long the oldest Uncertain one has been
 	// uncertain, or 0 without one.
@@ -22,7 +22,7 @@ type Backlog struct {
 
 // Backlog reads the state of the ledger's notification deliveries.
 func (l *Ledger) Backlog(ctx context.Context) (Backlog, error) {
-	rows, err := l.queries.DeliveriesByState(ctx)
+	rows, err := l.queries.NotificationDeliveriesByState(ctx)
 	if err != nil {
 		return Backlog{}, fmt.Errorf("postgres: %w", err)
 	}
@@ -31,12 +31,12 @@ func (l *Ledger) Backlog(ctx context.Context) (Backlog, error) {
 		return Backlog{}, fmt.Errorf("postgres: %w", err)
 	}
 	b := Backlog{
-		Deliveries:      make(map[notifications.State]int64, len(rows)),
-		OldestReady:     seconds(waits.OldestReady),
-		OldestUncertain: seconds(waits.OldestUncertain),
+		NotificationDeliveries: make(map[notifications.State]int64, len(rows)),
+		OldestReady:            seconds(waits.OldestReady),
+		OldestUncertain:        seconds(waits.OldestUncertain),
 	}
 	for _, row := range rows {
-		b.Deliveries[notifications.State(row.State)] = row.Deliveries
+		b.NotificationDeliveries[notifications.State(row.State)] = row.NotificationDeliveries
 	}
 	return b, nil
 }

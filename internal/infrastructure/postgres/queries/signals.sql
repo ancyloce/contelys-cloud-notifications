@@ -1,6 +1,6 @@
--- name: DeliveriesByState :many
+-- name: NotificationDeliveriesByState :many
 -- The notification deliveries by state, which the signals report at each scrape.
-SELECT state, count(*) AS deliveries FROM notification_delivery GROUP BY state;
+SELECT state, count(*) AS notification_deliveries FROM notification_delivery GROUP BY state;
 
 -- name: OldestWaits :one
 -- How long the oldest READY notification delivery has waited since its notification was accepted,

@@ -123,8 +123,8 @@ func TestAFailedAcceptanceLeavesNothingBehind(t *testing.T) {
 // each with a notification delivery of its own. One commits, and the other finds the inbox marker
 // that the first committed, rolls back and treats the event as a repeat, so its notification
 // delivery never exists and is never sent. The copy on the third partition is a repeat too. Only
-// the consumer that committed reports the acceptance, after its commit (Q23 of the plan, ticket
-// T17), so the race reports one acceptance and one send attempt.
+// the consumer that committed reports the acceptance, after its commit (ticket T17, design,
+// section 03), so the race reports one acceptance and one send attempt.
 func TestTwoConsumersAcceptingOneEventGiveOneEmail(t *testing.T) {
 	s := defaults(t)
 	first, edge := startInvitationInstance(t, s)

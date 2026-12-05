@@ -9,26 +9,26 @@ import (
 	"context"
 )
 
-const deliveriesByState = `-- name: DeliveriesByState :many
-SELECT state, count(*) AS deliveries FROM notification_delivery GROUP BY state
+const notificationDeliveriesByState = `-- name: NotificationDeliveriesByState :many
+SELECT state, count(*) AS notification_deliveries FROM notification_delivery GROUP BY state
 `
 
-type DeliveriesByStateRow struct {
-	State      string
-	Deliveries int64
+type NotificationDeliveriesByStateRow struct {
+	State                  string
+	NotificationDeliveries int64
 }
 
 // The notification deliveries by state, which the signals report at each scrape.
-func (q *Queries) DeliveriesByState(ctx context.Context) ([]DeliveriesByStateRow, error) {
-	rows, err := q.db.Query(ctx, deliveriesByState)
+func (q *Queries) NotificationDeliveriesByState(ctx context.Context) ([]NotificationDeliveriesByStateRow, error) {
+	rows, err := q.db.Query(ctx, notificationDeliveriesByState)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	var items []DeliveriesByStateRow
+	var items []NotificationDeliveriesByStateRow
 	for rows.Next() {
-		var i DeliveriesByStateRow
-		if err := rows.Scan(&i.State, &i.Deliveries); err != nil {
+		var i NotificationDeliveriesByStateRow
+		if err := rows.Scan(&i.State, &i.NotificationDeliveries); err != nil {
 			return nil, err
 		}
 		items = append(items, i)

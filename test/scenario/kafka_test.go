@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/twmb/franz-go/pkg/kerr"
 	"github.com/twmb/franz-go/pkg/kgo"
 	"github.com/twmb/franz-go/pkg/kmsg"
 	"google.golang.org/protobuf/proto"
@@ -172,15 +173,31 @@ func waitGroupOf(t *testing.T, consumerGroup, topicName, state string, members i
 // topicID is the ID that Kafka gave the topic.
 func topicID(t *testing.T, name string) [16]byte {
 	t.Helper()
+	topic, err := describeTopic(context.Background(), kafkaClient(t), name)
+	if err != nil {
+		t.Fatalf("the ID of topic %s: %v", name, err)
+	}
+	return topic.TopicID
+}
+
+// describeTopic is what Kafka's metadata says of the topic with the name, or the error of its
+// answer, as kerr.UnknownTopicOrPartition for a topic that does not exist.
+func describeTopic(ctx context.Context, client *kgo.Client, name string) (kmsg.MetadataResponseTopic, error) {
 	request := kmsg.NewPtrMetadataRequest()
 	topic := kmsg.NewMetadataRequestTopic()
 	topic.Topic = &name
 	request.Topics = append(request.Topics, topic)
-	response, err := request.RequestWith(context.Background(), kafkaClient(t))
-	if err != nil || len(response.Topics) != 1 || response.Topics[0].ErrorCode != 0 {
-		t.Fatalf("the ID of topic %s: %v %+v", name, err, response)
+	response, err := request.RequestWith(ctx, client)
+	if err != nil {
+		return kmsg.MetadataResponseTopic{}, err
 	}
-	return response.Topics[0].TopicID
+	if len(response.Topics) != 1 {
+		return kmsg.MetadataResponseTopic{}, fmt.Errorf("the metadata of %s describes %d topics", name, len(response.Topics))
+	}
+	if err := kerr.ErrorForCode(response.Topics[0].ErrorCode); err != nil {
+		return kmsg.MetadataResponseTopic{}, fmt.Errorf("the metadata of %s: %w", name, err)
+	}
+	return response.Topics[0], nil
 }
 
 // committedOffset is the offset that the consumer group of the subscription "invitations" committed
